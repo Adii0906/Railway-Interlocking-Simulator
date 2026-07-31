@@ -44,11 +44,11 @@ export class CanvasRenderer {
     this.cssH = rect.height
     this.canvas.width = Math.floor(rect.width * this.dpr)
     this.canvas.height = Math.floor(rect.height * this.dpr)
-    const { worldW, worldH } = this.engine.layout
+    const { width, height } = this.engine.layout
     const pad = 30
-    this.scale = Math.min((rect.width - pad) / worldW, (rect.height - pad) / worldH)
-    this.offX = (rect.width - worldW * this.scale) / 2
-    this.offY = (rect.height - worldH * this.scale) / 2
+    this.scale = Math.min((rect.width - pad) / width, (rect.height - pad) / height)
+    this.offX = (rect.width - width * this.scale) / 2
+    this.offY = (rect.height - height * this.scale) / 2
   }
 
   wx(x: number) {
@@ -76,11 +76,10 @@ export class CanvasRenderer {
     ctx.fillRect(0, 0, this.cssW, this.cssH)
     this.drawGrid()
 
-    this.drawThroughLines()
+    this.drawMainLines()
     this.drawTracks(selected, hover)
     this.drawReleaseAnims()
     this.drawRouteOverlays()
-    this.drawCrossoverPoint()
     this.drawPoints(selected)
     this.drawPlatforms(selected)
     this.drawTrains(selected)
@@ -146,43 +145,49 @@ export class CanvasRenderer {
     ctx.restore()
   }
 
-  // The two through / running lines where AI services loop continuously.
-  private drawThroughLines() {
+  // Draw Up Main Line (top, rightbound) and Down Main Line (bottom, leftbound)
+  // with animated flow dashes, direction chevrons, and labels.
+  private drawMainLines() {
     const eng = this.engine
     const ctx = this.ctx
-    for (const tl of eng.layout.throughLines) {
-      const pts = tl.poly.pts
-      // rail bed + subtle running-line glow
+    const w = eng.layout.width
+    const pad = 40
+    const lines: { y: number; dir: 1 | -1; label: string; dirLabel: string }[] = [
+      { y: eng.layout.upMainY, dir: 1, label: "UP MAIN LINE (80 km/h)", dirLabel: "→" },
+      { y: eng.layout.dnMainY, dir: -1, label: "DOWN MAIN LINE (80 km/h)", dirLabel: "←" },
+    ]
+    for (const tl of lines) {
+      const pts = [
+        { x: -pad, y: tl.y },
+        { x: w + pad, y: tl.y },
+      ]
       this.strokePoly(pts, 6 * this.scale + 0.5, "#141a22")
-      this.drawSleepers(tl.poly, "approach")
-      this.strokePoly(pts, 2.6 * this.scale, "#3d4b59")
-      // faint animated flow to signal these lines are always live
-      const off = -(this.t * 60) % 40
-      this.strokePolyDashed(pts, 1.5 * this.scale, "rgba(120,180,210,0.35)", [3, 37], off, 0)
-
+      this.strokePoly(pts, 2.6 * this.scale, "#4d6b82")
+      const off = -(this.t * 60 * tl.dir) % 40
+      this.strokePolyDashed(pts, 1.5 * this.scale, "rgba(140,200,235,0.40)", [3, 37], off, 0)
       // direction chevrons
-      const dir = tl.dir === "UP" ? 1 : -1
       ctx.save()
-      ctx.fillStyle = "rgba(150,185,210,0.5)"
+      ctx.fillStyle = "rgba(150,195,225,0.55)"
       const y = this.wy(tl.y)
-      for (let x = 120; x < eng.layout.worldW - 120; x += 150) {
+      for (let x = 160; x < w - 160; x += 160) {
         const sx = this.wx(x)
         ctx.beginPath()
-        ctx.moveTo(sx - dir * 4, y - 4)
-        ctx.lineTo(sx + dir * 4, y)
-        ctx.lineTo(sx - dir * 4, y + 4)
+        ctx.moveTo(sx - tl.dir * 5, y - 5)
+        ctx.lineTo(sx + tl.dir * 5, y)
+        ctx.lineTo(sx - tl.dir * 5, y + 5)
         ctx.closePath()
         ctx.fill()
       }
       ctx.restore()
-
       // line label plate
       ctx.save()
       ctx.font = "bold 9px ui-monospace, monospace"
-      ctx.fillStyle = "rgba(150,185,210,0.7)"
-      ctx.textAlign = tl.dir === "UP" ? "left" : "right"
-      const lx = tl.dir === "UP" ? this.wx(30) : this.wx(eng.layout.worldW - 30)
-      ctx.fillText(tl.label, lx, this.wy(tl.y) - 10)
+      ctx.fillStyle = "rgba(160,200,225,0.8)"
+      ctx.textAlign = tl.dir > 0 ? "left" : "right"
+      const lx = tl.dir > 0 ? this.wx(30) : this.wx(w - 30)
+      ctx.fillText(tl.label, lx, this.wy(tl.y) - 11)
+      ctx.fillStyle = "rgba(180,210,230,0.6)"
+      ctx.fillText(tl.dirLabel, lx + (tl.dir > 0 ? 2 : -2), this.wy(tl.y) + 14)
       ctx.restore()
     }
   }
@@ -631,7 +636,7 @@ export class CanvasRenderer {
     const eng = this.engine
     const cx = this.cssW / 2
     const y = 8
-    const text = eng.layout.stationName.toUpperCase()
+    const text = "INTERLOCKING JUNCTION"
     ctx.save()
     ctx.font = "bold 13px ui-monospace, monospace"
     const w = ctx.measureText(text).width + 44

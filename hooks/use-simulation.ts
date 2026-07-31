@@ -1,13 +1,11 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Engine } from "@/lib/sim/engine"
+import { Engine, type AudioEvent } from "@/lib/sim/engine"
 import { CanvasRenderer, type Selection } from "@/lib/render/renderer"
 import type { TrainType } from "@/lib/sim/types"
+import { AudioManager } from "@/lib/audio/audio-manager"
 
-// A lightweight snapshot of engine state that React renders. We copy only the
-// primitives the panels need so re-renders stay cheap while the canvas draws
-// straight from the live Engine instance every frame.
 export interface SimSnapshot {
   clock: string
   paused: boolean
@@ -15,6 +13,8 @@ export interface SimSnapshot {
   night: boolean
   autoMode: boolean
   overrideMode: boolean
+  muted: boolean
+  volume: number
   trains: {
     id: string
     number: string
@@ -26,8 +26,8 @@ export interface SimSnapshot {
     emergency: boolean
     dwell: number
     totalDwell: number
-    ai: boolean
-    line: string | null
+    through: boolean
+    dir: "LEFT" | "RIGHT"
   }[]
   platforms: { index: number; status: string; closed: boolean; isMain: boolean }[]
   signals: { id: string; aspect: string; kind: string }[]
@@ -49,17 +49,22 @@ export function useSimulation() {
   const engineRef = useRef<Engine | null>(null)
   const rendererRef = useRef<CanvasRenderer | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const audioRef = useRef<AudioManager | null>(null)
   const rafRef = useRef<number>(0)
   const lastRef = useRef<number>(0)
   const clearedRef = useRef(0)
   const conflictsRef = useRef(0)
   const lastLogLenRef = useRef(0)
+  const lastAudioLenRef = useRef(0)
 
   const [snapshot, setSnapshot] = useState<SimSnapshot | null>(null)
   const [selected, setSelected] = useState<Selection | null>(null)
   const hoverRef = useRef<Selection | null>(null)
+  const [muted, setMuted] = useState(false)
+  const [volume, setVolume] = useState(0.65)
 
   if (!engineRef.current) engineRef.current = new Engine()
+  if (!audioRef.current) audioRef.current = new AudioManager()
 
   const buildSnapshot = useCallback((): SimSnapshot => {
     const eng = engineRef.current!
@@ -71,6 +76,8 @@ export function useSimulation() {
       night: eng.night,
       autoMode: eng.autoMode,
       overrideMode: eng.overrideMode,
+      muted: audioRef.current?.muted ?? false,
+      volume: audioRef.current?.volume ?? 0,
       trains: eng.trains.map((t) => ({
         id: t.id,
         number: t.number,
@@ -82,8 +89,8 @@ export function useSimulation() {
         emergency: t.emergency,
         dwell: Math.max(0, t.dwellRemaining),
         totalDwell: t.totalDwell,
-        ai: t.ai,
-        line: t.line,
+        through: t.targetPlatform === 0,
+        dir: t.spawnDir,
       })),
       platforms: eng.layout.platforms.map((p) => ({
         index: p.index,
@@ -105,14 +112,28 @@ export function useSimulation() {
       activeRoutes: Array.from(eng.activeRoutes.keys()),
       log: eng.log.slice(-80).reverse(),
       stats: {
-        total: eng.trains.filter((t) => !t.ai).length,
+        total: eng.trains.length,
         running: eng.trains.filter((t) => t.speed > 1).length,
         cleared: clearedRef.current,
         conflicts: conflictsRef.current,
         activeRoutes: eng.activeRoutes.size,
         occupiedBlocks,
-        through: eng.trains.filter((t) => t.ai).length,
+        through: eng.trains.filter((t) => t.targetPlatform === 0).length,
       },
+    }
+  }, [])
+
+  const processAudioEvents = useCallback(() => {
+    const eng = engineRef.current!
+    const audio = audioRef.current
+    if (!audio) return
+    const events = eng.audioEvents
+    if (events.length <= lastAudioLenRef.current) return
+    const newEvents: AudioEvent[] = events.slice(lastAudioLenRef.current)
+    lastAudioLenRef.current = events.length
+    // de-duplicate within a short window in case of engine repeats
+    for (const ev of newEvents) {
+      audio.play(ev.trainId, ev.kind)
     }
   }, [])
 
@@ -127,13 +148,14 @@ export function useSimulation() {
       const clearedBefore = eng.trains.filter((t) => t.finished).length
       eng.update(dt)
 
-      // track cleared + conflicts from the log deltas
       const newEntries = eng.log.slice(lastLogLenRef.current)
       lastLogLenRef.current = eng.log.length
       for (const e of newEntries) {
         if (e.msg.includes("cleared the section")) clearedRef.current += 1
         if (e.level === "error" && e.msg.includes("REFUSAL")) conflictsRef.current += 1
       }
+
+      processAudioEvents()
 
       if (rendererRef.current) {
         rendererRef.current.render(selected, hoverRef.current, Math.min(0.05, dt))
@@ -143,8 +165,7 @@ export function useSimulation() {
     }
     rafRef.current = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(rafRef.current)
-    // selected is read inside the loop via closure; re-bind when it changes
-  }, [buildSnapshot, selected])
+  }, [buildSnapshot, selected, processAudioEvents])
 
   const attachCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
     canvasRef.current = canvas
@@ -154,7 +175,6 @@ export function useSimulation() {
     }
   }, [])
 
-  // resize handling
   useEffect(() => {
     const onResize = () => rendererRef.current?.resize()
     window.addEventListener("resize", onResize)
@@ -166,6 +186,8 @@ export function useSimulation() {
       const r = rendererRef.current
       const canvas = canvasRef.current
       if (!r || !canvas) return
+      // unlock audio on first user gesture (iOS/Safari)
+      audioRef.current?.unlock().catch(() => {})
       const rect = canvas.getBoundingClientRect()
       const sx = e.clientX - rect.left
       const sy = e.clientY - rect.top
@@ -180,7 +202,6 @@ export function useSimulation() {
     [],
   )
 
-  // --- control actions -----------------------------------------------------
   const eng = engineRef.current
   const actions = {
     togglePause: () => { eng.paused = !eng.paused },
@@ -188,7 +209,7 @@ export function useSimulation() {
     toggleNight: () => { eng.night = !eng.night },
     toggleAuto: () => { eng.autoMode = !eng.autoMode; eng.addLog(`Auto-route mode ${eng.autoMode ? "ENABLED" : "DISABLED"}`, "warn") },
     toggleOverride: () => { eng.overrideMode = !eng.overrideMode; eng.addLog(`Override mode ${eng.overrideMode ? "ENABLED — interlocking bypassed" : "disabled"}`, eng.overrideMode ? "error" : "info") },
-    spawn: (type: TrainType, platform: number) => eng.spawnTrain(type, platform),
+    spawn: (type: TrainType, platform: number, dir: "LEFT" | "RIGHT" = "LEFT") => eng.spawnTrain(type, platform, dir),
     setRoute: (id: string) => eng.setRoute(id, undefined, eng.overrideMode),
     cancelRoute: (id: string) => eng.cancelRoute(id),
     throwPoint: (id: string) => eng.throwPoint(id),
@@ -196,7 +217,29 @@ export function useSimulation() {
     holdTrain: (id: string, h: boolean) => eng.holdTrain(id, h),
     emergencyStop: (id: string, on: boolean) => eng.emergencyStop(id, on),
     removeTrain: (id: string) => eng.removeTrain(id),
-    reset: () => { eng.reset(); clearedRef.current = 0; conflictsRef.current = 0; lastLogLenRef.current = 0 },
+    reset: () => {
+      eng.reset()
+      clearedRef.current = 0
+      conflictsRef.current = 0
+      lastLogLenRef.current = 0
+      lastAudioLenRef.current = 0
+      audioRef.current?.stopAll()
+    },
+    toggleMute: () => {
+      const am = audioRef.current
+      if (!am) return
+      am.setMuted(!am.muted)
+      setMuted(am.muted)
+    },
+    setVolume: (v: number) => {
+      const am = audioRef.current
+      if (!am) return
+      am.setVolume(v)
+      setVolume(am.volume)
+    },
+    unlockAudio: async () => {
+      await audioRef.current?.unlock()
+    },
   }
 
   return { engine: eng, snapshot, selected, setSelected, attachCanvas, handlePointer, actions }

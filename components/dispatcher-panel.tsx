@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { Route, Plus, Waypoints, TrafficCone } from "lucide-react"
+import { Route, Plus, Waypoints, TrafficCone, ArrowRight, ArrowLeft } from "lucide-react"
 import { Panel, CtrlButton } from "./panel"
 import type { SimSnapshot } from "@/hooks/use-simulation"
 import type { TrainType } from "@/lib/sim/types"
@@ -20,7 +20,7 @@ export function DispatcherPanel({
 }: {
   snap: SimSnapshot
   actions: {
-    spawn: (type: TrainType, platform: number) => void
+    spawn: (type: TrainType, platform: number, dir?: "LEFT" | "RIGHT") => void
     setRoute: (id: string) => void
     cancelRoute: (id: string) => void
     throwPoint: (id: string) => void
@@ -29,8 +29,12 @@ export function DispatcherPanel({
 }) {
   const [spawnType, setSpawnType] = useState<TrainType>("PASSENGER")
   const [spawnPlat, setSpawnPlat] = useState(3)
+  const [spawnDir, setSpawnDir] = useState<"LEFT" | "RIGHT">("LEFT")
+  const [viewDir, setViewDir] = useState<"U" | "D">("U")
 
   const activeSet = new Set(snap.activeRoutes)
+
+  const spawnThrough = spawnPlat === 0
 
   return (
     <div className="flex h-full flex-col gap-3">
@@ -44,30 +48,73 @@ export function DispatcherPanel({
               </CtrlButton>
             ))}
           </div>
-          <div className="grid grid-cols-6 gap-1.5">
-            {[1, 2, 3, 4, 5, 6].map((k) => (
-              <CtrlButton key={k} active={spawnPlat === k} onClick={() => setSpawnPlat(k)} variant="accent">
-                {k}
-              </CtrlButton>
-            ))}
+          <div className="grid grid-cols-2 gap-1.5">
+            <CtrlButton active={spawnDir === "LEFT"} onClick={() => setSpawnDir("LEFT")} variant="accent">
+              <ArrowRight className="mr-1 h-3 w-3" /> West
+            </CtrlButton>
+            <CtrlButton active={spawnDir === "RIGHT"} onClick={() => setSpawnDir("RIGHT")} variant="accent">
+              East <ArrowLeft className="ml-1 h-3 w-3" />
+            </CtrlButton>
           </div>
-          <CtrlButton variant="success" onClick={() => actions.spawn(spawnType, spawnPlat)} className="py-2">
-            Dispatch to Platform {spawnPlat}
+          <div>
+            <div className="mb-1 text-[9px] uppercase tracking-widest text-muted-foreground">Target Platform</div>
+            <div className="grid grid-cols-7 gap-1.5">
+              <CtrlButton active={spawnThrough} onClick={() => setSpawnPlat(0)} variant="success">
+                TH
+              </CtrlButton>
+              {[1, 2, 3, 4, 5, 6].map((k) => (
+                <CtrlButton key={k} active={spawnPlat === k} onClick={() => setSpawnPlat(k)}>
+                  {k}
+                </CtrlButton>
+              ))}
+            </div>
+          </div>
+          <CtrlButton
+            variant="success"
+            onClick={() => actions.spawn(spawnType, spawnPlat, spawnDir)}
+            className="py-2"
+          >
+            {spawnThrough ? "Dispatch Through" : `Dispatch to P${spawnPlat}`} · {spawnDir === "LEFT" ? "→ East" : "West ←"}
           </CtrlButton>
         </div>
       </Panel>
 
-      {/* Route table */}
+      {/* Route direction toggle */}
       <Panel title="Route Setting" icon={<Route className="h-3.5 w-3.5" />} className="shrink-0">
+        <div className="mb-2 grid grid-cols-2 gap-1.5">
+          <CtrlButton active={viewDir === "U"} onClick={() => setViewDir("U")}>
+            <ArrowRight className="mr-1 h-3 w-3" /> UP Routes
+          </CtrlButton>
+          <CtrlButton active={viewDir === "D"} onClick={() => setViewDir("D")}>
+            DN Routes <ArrowLeft className="ml-1 h-3 w-3" />
+          </CtrlButton>
+        </div>
         <div className="flex flex-col gap-1">
           <div className="grid grid-cols-[auto_1fr_1fr] items-center gap-1.5 pb-1 text-[9px] uppercase tracking-widest text-muted-foreground">
             <span>PF</span>
             <span className="text-center">Arrival</span>
             <span className="text-center">Departure</span>
           </div>
-          {[1, 2, 3, 4, 5, 6].map((k) => {
-            const arr = `ARR_P${k}`
-            const dep = `DEP_P${k}`
+          {[0, 1, 2, 3, 4, 5, 6].map((k) => {
+            if (k === 0) {
+              const thruId = viewDir === "U" ? "THRU_UP" : "THRU_DN"
+              const on = activeSet.has(thruId)
+              return (
+                <div key="thru" className="mt-1 border-t border-border pt-1.5">
+                  <div className="grid grid-cols-[auto_1fr] items-center gap-1.5">
+                    <span className="w-5 text-center font-mono text-[10px] font-bold text-chart-3">TH</span>
+                    <RouteCell
+                      on={on}
+                      onSet={() => actions.setRoute(thruId)}
+                      onCancel={() => actions.cancelRoute(thruId)}
+                      label={viewDir === "U" ? "THRU→" : "←THRU"}
+                    />
+                  </div>
+                </div>
+              )
+            }
+            const arr = `ARR_${viewDir}_P${k}`
+            const dep = `DEP_${viewDir}_P${k}`
             const arrOn = activeSet.has(arr)
             const depOn = activeSet.has(dep)
             return (
@@ -101,7 +148,7 @@ export function DispatcherPanel({
       </Panel>
 
       {/* Points */}
-      <Panel title="Points / Turnouts" icon={<Waypoints className="h-3.5 w-3.5" />} className="min-h-0 flex-1">
+      <Panel title="Points / Turnouts" icon={<Waypoints className="h-3.5 w-3.5" />} className="min-h-0 flex-1 overflow-y-auto">
         <div className="grid grid-cols-2 gap-1.5">
           {snap.points.map((pt) => (
             <button

@@ -66,30 +66,13 @@ function TrainInspector({
   if (!tr) return <p className="text-[11px] text-muted-foreground">Train has left the section.</p>
   const kmh = Math.round(tr.speed * 0.9)
 
-  if (tr.ai) {
-    const rows: [string, string][] = [
-      ["Service", tr.number],
-      ["Class", tr.type],
-      ["Mode", "Autonomous"],
-      ["Speed", `${kmh} km/h`],
-      ["Line", tr.line === "UP_MAIN" ? "Up Through" : "Dn Through"],
-    ]
-    return (
-      <div className="flex flex-col gap-2.5">
-        <KV rows={rows} />
-        <p className="rounded border border-border bg-background/50 px-2 py-1.5 text-[10px] leading-relaxed text-muted-foreground">
-          Through-running service under automatic control. Platform routes are unaffected by this train.
-        </p>
-      </div>
-    )
-  }
-
   const rows: [string, string][] = [
     ["Service", tr.number],
     ["Class", tr.type],
     ["Status", tr.status.replace(/_/g, " ")],
+    ["Direction", tr.through ? "Through Running" : (tr.dir === "LEFT" ? "West → East (UP)" : "East → West (DN)")],
     ["Speed", `${kmh} km/h`],
-    ["Platform", `PF ${tr.platform}`],
+    ["Target", tr.through ? "Pass through without stop" : `Platform ${tr.platform}`],
   ]
   if (tr.status === "DWELLING") rows.push(["Dwell left", `${Math.ceil(tr.dwell)}s`])
   return (

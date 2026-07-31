@@ -1,165 +1,270 @@
-import { makePolyline, smoothLead, dist, type Pt } from "./geometry"
-import type { Block, Layout, PlatformDef, PointDef, RouteDef, SignalDef, ThroughLine } from "./types"
-
-// ---------------------------------------------------------------------------
-// Station geometry constants (world coordinates)
-// ---------------------------------------------------------------------------
-const WORLD_W = 1600
-const WORLD_H = 660
-
-const Y_LADDER = 330 // running/ladder centre line
-const PLAT_Y = [0, 150, 222, 294, 366, 438, 510] // 1-indexed
-const PLAT_X_START = 500
-const PLAT_X_END = 1100
-
-const LADDER_LX = [0, 250, 292, 334, 376, 418, 460] // left ladder node x, 1-indexed
-const LADDER_RX = [0, 1350, 1308, 1266, 1224, 1182, 1140] // right ladder node x
-
-const PLAT_LEN_M = [0, 640, 620, 750, 750, 560, 540] // "platform length" metres for flavour
-const PLAT_MAIN = [false, false, false, true, true, false, false] // P3/P4 are main lines
-
-function p(x: number, y: number): Pt {
-  return { x, y }
-}
-
-// ---------------------------------------------------------------------------
-// Chain orientation: given per-block point arrays in travel order, flip each so
-// it connects head-to-tail, producing one continuous centreline.
-// ---------------------------------------------------------------------------
-function orientChain(chains: Pt[][]): Pt[][] {
-  const out: Pt[][] = []
-  for (let i = 0; i < chains.length; i++) {
-    const c = chains[i].slice()
-    if (i === 0) {
-      if (chains.length > 1) {
-        const next = chains[1]
-        const nEnds = [next[0], next[next.length - 1]]
-        const cStart = c[0]
-        const cEnd = c[c.length - 1]
-        const dEnd = Math.min(dist(cEnd, nEnds[0]), dist(cEnd, nEnds[1]))
-        const dStart = Math.min(dist(cStart, nEnds[0]), dist(cStart, nEnds[1]))
-        if (dStart < dEnd) c.reverse()
-      }
-    } else {
-      const prev = out[i - 1]
-      const prevEnd = prev[prev.length - 1]
-      if (dist(c[c.length - 1], prevEnd) < dist(c[0], prevEnd)) c.reverse()
-    }
-    out.push(c)
-  }
-  return out
-}
-
-function buildRoutePoly(orderedBlockIds: string[], blocks: Record<string, Block>) {
-  const chains = orderedBlockIds.map((id) => blocks[id].poly.pts)
-  const oriented = orientChain(chains)
-  const allPts: Pt[] = []
-  const ranges: { blockId: string; start: number; end: number }[] = []
-  let cursor = 0
-  oriented.forEach((pts, i) => {
-    const len = makePolyline(pts).length
-    const start = cursor
-    const end = cursor + len
-    ranges.push({ blockId: orderedBlockIds[i], start, end })
-    cursor = end
-    for (const pt of pts) {
-      const last = allPts[allPts.length - 1]
-      if (last && Math.abs(last.x - pt.x) < 0.001 && Math.abs(last.y - pt.y) < 0.001) continue
-      allPts.push(pt)
-    }
-  })
-  return { poly: makePolyline(allPts), ranges }
-}
+import type { Block, PointDef, SignalDef, PlatformDef, Layout, RouteDef } from "./types"
+import type { Pt } from "./geometry"
+import { makePolyline, orientChain, smoothLead } from "./geometry"
 
 export function buildLayout(): Layout {
-  const blocks: Record<string, Block> = {}
-  const addBlock = (id: string, pts: Pt[], kind: Block["kind"]) => {
-    blocks[id] = { id, poly: makePolyline(pts), kind }
+  const W = 2600
+  const UP_MAIN_Y = 240
+  const DN_MAIN_Y = 480
+  const PLAT_Y = [0, 110, 165, 240, 480, 545, 600]
+  const PLAT_LEN_M = [0, 290, 290, 320, 320, 290, 290]
+  const PLAT_MAIN = [false, false, false, true, true, false, false]
+  const PLAT_X_START = 760
+  const PLAT_X_END = 1320
+
+  // Left ladder progressive divergence points
+  const LX = {
+    UP_A: 340,
+    UP_B: 430,
+    DN_A: 360,
+    DN_B: 450,
+    CROSS: 520,
+  }
+  // Right ladder progressive convergence points (mirrored)
+  const RX = {
+    UP_A: 2060,
+    UP_B: 1970,
+    DN_A: 2040,
+    DN_B: 1950,
+    CROSS: 1880,
   }
 
-  // Left approach
-  addBlock("AL1", [p(40, Y_LADDER), p(150, Y_LADDER)], "approach")
-  addBlock("AL2", [p(150, Y_LADDER), p(LADDER_LX[1], Y_LADDER)], "approach")
+  const p = (x: number, y: number): Pt => ({ x, y })
 
-  // Left ladder through blocks + diverging leads
-  for (let i = 1; i <= 6; i++) {
-    // lead from ladder node i up/down to platform i
-    addBlock(`LEADL_${i}`, smoothLead(p(LADDER_LX[i], Y_LADDER), p(PLAT_X_START, PLAT_Y[i])), "lead")
-    if (i <= 5) {
-      addBlock(`THL_${i}`, [p(LADDER_LX[i], Y_LADDER), p(LADDER_LX[i + 1], Y_LADDER)], "throat")
+  const addBlock = (
+    id: string,
+    pts: Pt[],
+    kind: Block["kind"],
+    extra?: Partial<Block>,
+  ) => {
+    blocks[id] = { id, poly: makePolyline(pts), length: 0, kind, occupied: false, lockedBy: null, ...extra }
+  }
+
+  const buildRoutePoly = (chain: string[], blocks: Record<string, Block>) => {
+    const oriented = orientChain(chain, blocks)
+    const ranges = [] as { blockId: string; start: number; end: number }[]
+    let s = 0
+    const pts: Pt[] = []
+    for (const step of oriented) {
+      const seg = blocks[step.blockId].poly
+      const start = s
+      for (let i = 0; i < seg.pts.length - 1; i++) {
+        const a = seg.pts[step.rev ? seg.pts.length - 1 - i : i]
+        const b = seg.pts[step.rev ? seg.pts.length - 2 - i : i + 1]
+        const last = pts[pts.length - 1]
+        if (last && Math.abs(last.x - a.x) < 0.001 && Math.abs(last.y - a.y) < 0.001) {
+          // no-op
+        } else {
+          pts.push({ ...a })
+          s += last ? Math.hypot(a.x - last.x, a.y - last.y) : 0
+        }
+        pts.push({ ...b })
+        s += Math.hypot(b.x - a.x, b.y - a.y)
+      }
+      ranges.push({ blockId: step.blockId, start, end: s })
     }
+    return { poly: makePolyline(pts), ranges }
   }
 
-  // Platforms
+  const blocks: Record<string, Block> = {}
+
+  // ============ APPROACHES ============
+  addBlock("AL_UP1", [p(40, UP_MAIN_Y), p(220, UP_MAIN_Y)], "approach")
+  addBlock("AL_UP2", [p(220, UP_MAIN_Y), p(LX.UP_A, UP_MAIN_Y)], "approach")
+
+  addBlock("AL_DN1", [p(40, DN_MAIN_Y), p(220, DN_MAIN_Y)], "approach")
+  addBlock("AL_DN2", [p(220, DN_MAIN_Y), p(LX.DN_A, DN_MAIN_Y)], "approach")
+
+  addBlock("AR_UP1", [p(RX.UP_A, UP_MAIN_Y), p(2380, UP_MAIN_Y)], "approach")
+  addBlock("AR_UP2", [p(2380, UP_MAIN_Y), p(2560, UP_MAIN_Y)], "approach")
+
+  addBlock("AR_DN1", [p(RX.DN_A, DN_MAIN_Y), p(2380, DN_MAIN_Y)], "approach")
+  addBlock("AR_DN2", [p(2380, DN_MAIN_Y), p(2560, DN_MAIN_Y)], "approach")
+
+  // ============ LEFT THROAT: UP MAIN LADDER (UP → P3/P2/P1) ============
+  // PU_A NORMAL → straight through (UP main continues, becomes P3 main line lead)
+  // PU_A REVERSE → diverge up to mid-ladder y = (165+240)/2 = 200 for P2 line
+  // PU_B NORMAL → along mid-ladder to P2 lead
+  // PU_B REVERSE → diverge further up to P1
+  addBlock("U_TH_A", [p(LX.UP_A, UP_MAIN_Y), p(LX.UP_B, UP_MAIN_Y)], "throat")
+  addBlock("U_MID_A", smoothLead(p(LX.UP_A, UP_MAIN_Y), p(LX.UP_B, PLAT_Y[2])), "lead") // diverge for mid-level P2 heading
+  addBlock("U_TH_B", [p(LX.UP_B, PLAT_Y[2]), p(LX.CROSS, PLAT_Y[2])], "throat")
+  addBlock("U_L_P2", smoothLead(p(LX.UP_B, PLAT_Y[2]), p(PLAT_X_START, PLAT_Y[2])), "lead") // P2 (index 2)
+  addBlock("U_L_P1", smoothLead(p(LX.UP_B, PLAT_Y[2]), p(PLAT_X_START, PLAT_Y[1])), "lead") // diverge further up P1
+  addBlock("U_L_P3", smoothLead(p(LX.CROSS, UP_MAIN_Y), p(PLAT_X_START, PLAT_Y[3])), "lead") // P3 straight off main (index3)
+  addBlock("U_TH_C", [p(LX.UP_B, UP_MAIN_Y), p(LX.CROSS, UP_MAIN_Y)], "throat")
+
+  // ============ LEFT THROAT: DN MAIN LADDER (DN exit left via DN main → P4/P5/P6) ============
+  // PD_A NORMAL → along DN main y=480 → through to P4
+  // PD_A REVERSE → diverge down to mid-ladder y=(480+545)/2
+  addBlock("D_TH_A", [p(LX.DN_A, DN_MAIN_Y), p(LX.DN_B, DN_MAIN_Y)], "throat")
+  addBlock("D_MID_A", smoothLead(p(LX.DN_A, DN_MAIN_Y), p(LX.DN_B, PLAT_Y[5])), "lead") // diverge for P5/P6 heading
+  addBlock("D_TH_B", [p(LX.DN_B, PLAT_Y[5]), p(LX.CROSS, PLAT_Y[5])], "throat")
+  addBlock("D_L_P5", smoothLead(p(LX.DN_B, PLAT_Y[5]), p(PLAT_X_START, PLAT_Y[5])), "lead") // P5
+  addBlock("D_L_P6", smoothLead(p(LX.DN_B, PLAT_Y[5]), p(PLAT_X_START, PLAT_Y[6])), "lead") // P6 diverge lower
+  addBlock("D_L_P4", smoothLead(p(LX.CROSS, DN_MAIN_Y), p(PLAT_X_START, PLAT_Y[4])), "lead") // P4 straight off DN main
+  addBlock("D_TH_C", [p(LX.DN_B, DN_MAIN_Y), p(LX.CROSS, DN_MAIN_Y)], "throat")
+
+  // ============ SCISSORS CROSSOVER (bridge UP ladder ↔ DN ladder at CROSS x=LXX) ============
+  // Only ONE crossover leg at a time — single bridge: y=240 down to y=480, allows:
+  // UP arrive → continue past U_TH_C → descend crossover → reach D_TH_B then continue to P4/P5/P6
+  // DN arrive (RIGHT) → exit left via DN main, or go up crossover to reach P3/P2/P1
+  // We need two one-way crossover segments to form a scissors actually:
+  addBlock("XOVER_U2D", smoothLead(p(LX.CROSS, UP_MAIN_Y), p(LX.CROSS + 80, DN_MAIN_Y)), "crossover")
+  addBlock("XOVER_D2U", smoothLead(p(LX.CROSS + 80, DN_MAIN_Y), p(LX.CROSS, UP_MAIN_Y)), "crossover")
+
+  // ============ PLATFORMS ============
   for (let i = 1; i <= 6; i++) {
     addBlock(`PLAT_${i}`, [p(PLAT_X_START, PLAT_Y[i]), p(PLAT_X_END, PLAT_Y[i])], "platform")
   }
 
-  // Right ladder leads + through blocks
-  for (let i = 1; i <= 6; i++) {
-    addBlock(`LEADR_${i}`, smoothLead(p(PLAT_X_END, PLAT_Y[i]), p(LADDER_RX[i], Y_LADDER)), "lead")
-    if (i <= 5) {
-      addBlock(`THR_${i}`, [p(LADDER_RX[i + 1], Y_LADDER), p(LADDER_RX[i], Y_LADDER)], "throat")
-    }
-  }
+  // ============ RIGHT THROAT: UP MAIN LADDER convergence mirror ============
+  addBlock("R_U_P3", smoothLead(p(PLAT_X_END, PLAT_Y[3]), p(RX.CROSS, UP_MAIN_Y)), "lead")
+  addBlock("R_U_TH_C", [p(RX.CROSS, UP_MAIN_Y), p(RX.UP_B, UP_MAIN_Y)], "throat")
+  addBlock("R_U_P2", smoothLead(p(PLAT_X_END, PLAT_Y[2]), p(RX.UP_B, PLAT_Y[2])), "lead")
+  addBlock("R_U_MID", smoothLead(p(RX.UP_B, PLAT_Y[2]), p(RX.UP_A, UP_MAIN_Y)), "lead")
+  addBlock("R_U_TH_A", [p(RX.UP_B, UP_MAIN_Y), p(RX.UP_A, UP_MAIN_Y)], "throat")
+  addBlock("R_U_P1", smoothLead(p(PLAT_X_END, PLAT_Y[1]), p(RX.UP_B, PLAT_Y[2])), "lead")
 
-  // Right approach (exit)
-  addBlock("AR2", [p(LADDER_RX[1], Y_LADDER), p(1450, Y_LADDER)], "approach")
-  addBlock("AR1", [p(1450, Y_LADDER), p(1560, Y_LADDER)], "approach")
+  // ============ RIGHT THROAT: DN MAIN LADDER convergence mirror ============
+  addBlock("R_D_P4", smoothLead(p(PLAT_X_END, PLAT_Y[4]), p(RX.CROSS, DN_MAIN_Y)), "lead")
+  addBlock("R_D_TH_C", [p(RX.CROSS, DN_MAIN_Y), p(RX.DN_B, DN_MAIN_Y)], "throat")
+  addBlock("R_D_P5", smoothLead(p(PLAT_X_END, PLAT_Y[5]), p(RX.DN_B, PLAT_Y[5])), "lead")
+  addBlock("R_D_MID", smoothLead(p(RX.DN_B, PLAT_Y[5]), p(RX.DN_A, DN_MAIN_Y)), "lead")
+  addBlock("R_D_TH_A", [p(RX.DN_B, DN_MAIN_Y), p(RX.DN_A, DN_MAIN_Y)], "throat")
+  addBlock("R_D_P6", smoothLead(p(PLAT_X_END, PLAT_Y[6]), p(RX.DN_B, PLAT_Y[5])), "lead")
 
-  // Crossover between the two main lines (P3 <-> P4), decorative + throwable
-  addBlock("XOVER", smoothLead(p(820, PLAT_Y[3]), p(900, PLAT_Y[4])), "crossover")
+  // Right side crossover mirror:
+  addBlock("R_XOVER_U2D", smoothLead(p(RX.CROSS, UP_MAIN_Y), p(RX.CROSS - 80, DN_MAIN_Y)), "crossover")
+  addBlock("R_XOVER_D2U", smoothLead(p(RX.CROSS - 80, DN_MAIN_Y), p(RX.CROSS, UP_MAIN_Y)), "crossover")
 
-  // ---------------------------------------------------------------------------
-  // Points
-  // ---------------------------------------------------------------------------
+  // Up main bypass segment (for THRU expresses skipping the station — between RX.CROSS-80 and LX.CROSS+80 on top y)
+  addBlock("THRU_UP", [p(LX.CROSS + 80, UP_MAIN_Y), p(RX.CROSS - 80, UP_MAIN_Y)], "mainline")
+  addBlock("THRU_DN", [p(RX.CROSS - 80, DN_MAIN_Y), p(LX.CROSS + 80, DN_MAIN_Y)], "mainline")
+
+  // =============== POINTS ===============
   const points: Record<string, PointDef> = {}
-  for (let i = 1; i <= 6; i++) {
-    // Left ladder point PL_i at ladder node
-    points[`PL_${i}`] = {
-      id: `PL_${i}`,
-      at: p(LADDER_LX[i], Y_LADDER),
-      normalTip: p(LADDER_LX[i] + 22, Y_LADDER),
-      reverseTip: p(LADDER_LX[i] + 16, Y_LADDER + (PLAT_Y[i] < Y_LADDER ? -10 : 10)),
-    }
-    points[`PR_${i}`] = {
-      id: `PR_${i}`,
-      at: p(LADDER_RX[i], Y_LADDER),
-      normalTip: p(LADDER_RX[i] - 22, Y_LADDER),
-      reverseTip: p(LADDER_RX[i] - 16, Y_LADDER + (PLAT_Y[i] < Y_LADDER ? -10 : 10)),
-    }
+
+  // UP side LEFT (diverging eastbound)
+  points["PU_A"] = {
+    id: "PU_A", at: p(LX.UP_A, UP_MAIN_Y),
+    normalTip: p(LX.UP_A + 28, UP_MAIN_Y),    // straight: U_TH_A → continues UP main spine (P3)
+    reverseTip: p(LX.UP_A + 22, UP_MAIN_Y - 10),// diverge: U_MID_A mid-ladder (P2/P1)
+    state: "NORMAL", moving: false, lockedBy: null,
   }
-  points["PX"] = {
-    id: "PX",
-    at: p(820, PLAT_Y[3]),
-    normalTip: p(842, PLAT_Y[3]),
-    reverseTip: p(838, PLAT_Y[3] + 12),
+  // Single point at mid-ladder (y=165): NORMAL = continue straight east onto P2 platform lead; REVERSE = split up to P1
+  points["PU_B"] = {
+    id: "PU_B", at: p(LX.UP_B, PLAT_Y[2]),
+    normalTip: p(LX.UP_B + 28, PLAT_Y[2]),    // NORMAL → straight east onto U_L_P2
+    reverseTip: p(LX.UP_B + 22, PLAT_Y[2] - 12), // REVERSE → diverge up to U_L_P1
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  // Crossover entry on UP main at LX.CROSS: NORMAL → straight onto P3 lead/THRU; REVERSE → crossover down to DN
+  points["PU_X"] = {
+    id: "PU_X", at: p(LX.CROSS, UP_MAIN_Y),
+    normalTip: p(LX.CROSS + 28, UP_MAIN_Y),
+    reverseTip: p(LX.CROSS + 20, UP_MAIN_Y + 12),
+    state: "NORMAL", moving: false, lockedBy: null,
   }
 
-  // ---------------------------------------------------------------------------
-  // Signals
-  // ---------------------------------------------------------------------------
+  // DN side LEFT:
+  points["PD_A"] = {
+    id: "PD_A", at: p(LX.DN_A, DN_MAIN_Y),
+    normalTip: p(LX.DN_A + 28, DN_MAIN_Y),     // straight DN main → P4 spine
+    reverseTip: p(LX.DN_A + 22, DN_MAIN_Y + 10),// diverge down mid-ladder for P5/P6
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  points["PD_B"] = {
+    id: "PD_B", at: p(LX.DN_B, PLAT_Y[5]),
+    normalTip: p(LX.DN_B + 28, PLAT_Y[5]),     // NORMAL straight east onto D_L_P5
+    reverseTip: p(LX.DN_B + 22, PLAT_Y[5] + 12),// REVERSE diverge down to D_L_P6
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  points["PD_X"] = {
+    id: "PD_X", at: p(LX.CROSS + 80, DN_MAIN_Y),
+    normalTip: p(LX.CROSS + 80 + 28, DN_MAIN_Y), // THRU_DN
+    reverseTip: p(LX.CROSS + 80 - 20, DN_MAIN_Y - 12),
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+
+  // ============ RIGHT side points (mirrored, consolidated) ============
+  points["RU_B"] = {
+    id: "RU_B", at: p(RX.UP_B, PLAT_Y[2]),
+    normalTip: p(RX.UP_B - 28, PLAT_Y[2]),      // NORMAL (coming east→west) from R_U_P2 converge west straight onto mid ladder
+    reverseTip: p(RX.UP_B - 22, PLAT_Y[2] - 12), // REVERSE from R_U_P1 converge up
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  points["RU_A"] = {
+    id: "RU_A", at: p(RX.UP_A, UP_MAIN_Y),
+    normalTip: p(RX.UP_A - 28, UP_MAIN_Y),       // straight west along UP main mainline (from P3/THRU direction)
+    reverseTip: p(RX.UP_A - 22, UP_MAIN_Y - 10), // converge R_U_MID from mid-ladder (coming from P1/P2)
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  points["RU_X"] = {
+    id: "RU_X", at: p(RX.CROSS, UP_MAIN_Y),
+    normalTip: p(RX.CROSS - 28, UP_MAIN_Y),      // from R_U_P3 / THRU onto main continue
+    reverseTip: p(RX.CROSS - 20, UP_MAIN_Y + 12),// R_XOVER (cross)
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+
+  points["RD_B"] = {
+    id: "RD_B", at: p(RX.DN_B, PLAT_Y[5]),
+    normalTip: p(RX.DN_B - 28, PLAT_Y[5]),       // from R_D_P5 straight onto DN mid ladder west
+    reverseTip: p(RX.DN_B - 22, PLAT_Y[5] + 12), // from R_D_P6 converge down
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  points["RD_A"] = {
+    id: "RD_A", at: p(RX.DN_A, DN_MAIN_Y),
+    normalTip: p(RX.DN_A - 28, DN_MAIN_Y),       // along DN main mainline straight
+    reverseTip: p(RX.DN_A - 22, DN_MAIN_Y + 10), // R_D_MID mid ladder converge
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+  points["RD_X"] = {
+    id: "RD_X", at: p(RX.CROSS - 80, DN_MAIN_Y),
+    normalTip: p(RX.CROSS - 80 + 28, DN_MAIN_Y), // THRU straight
+    reverseTip: p(RX.CROSS - 80 + 20, DN_MAIN_Y - 12), // R_XOVER_D2U
+    state: "NORMAL", moving: false, lockedBy: null,
+  }
+
+  // =============== SIGNALS (mimic panel reference naming) ===============
   const signals: Record<string, SignalDef> = {}
-  signals["DL"] = { id: "DL", at: p(90, Y_LADDER + 34), dir: "UP", kind: "distant", protects: "AL2", facingAngle: 0 }
-  signals["HL"] = { id: "HL", at: p(232, Y_LADDER + 34), dir: "UP", kind: "home", protects: "AL2", facingAngle: 0 }
+
+  // Distant + Home pair on UP direction (left entry from West)
+  signals["DL_UP"] = { id: "DL_UP", at: p(100, UP_MAIN_Y - 34), dir: "UP", kind: "distant", protects: "AL_UP2", facingAngle: 0 }
+  signals["HL_UP"] = { id: "HL_UP", at: p(260, UP_MAIN_Y - 34), dir: "UP", kind: "home", protects: "AL_UP2", facingAngle: 0 }
+
+  // Distant + Home pair on DN direction (right entry from East)
+  signals["DL_DN"] = { id: "DL_DN", at: p(2050, DN_MAIN_Y + 34), dir: "DOWN", kind: "distant", protects: "AR_DN1", facingAngle: Math.PI }
+  signals["HL_DN"] = { id: "HL_DN", at: p(2200, DN_MAIN_Y + 34), dir: "DOWN", kind: "home", protects: "AR_DN2", facingAngle: Math.PI }
+
+  // Platform IN signals (left end, approach to platform, UP direction entry)
   for (let i = 1; i <= 6; i++) {
-    signals[`SP${i}`] = {
-      id: `SP${i}`,
-      at: p(PLAT_X_END - 30, PLAT_Y[i] + 26),
+    signals[`P${i}_IN`] = {
+      id: `P${i}_IN`,
+      at: p(PLAT_X_START - 40, PLAT_Y[i] - 26),
       dir: "UP",
       kind: "starter",
       protects: `PLAT_${i}`,
       facingAngle: 0,
     }
   }
-  signals["HR"] = { id: "HR", at: p(1370, Y_LADDER - 34), dir: "DOWN", kind: "home", protects: "AR2", facingAngle: Math.PI }
-  signals["DR"] = { id: "DR", at: p(1520, Y_LADDER - 34), dir: "DOWN", kind: "distant", protects: "AR1", facingAngle: Math.PI }
-  signals["CS1"] = { id: "CS1", at: p(770, PLAT_Y[3] - 24), dir: "UP", kind: "shunt", protects: "PLAT_3", facingAngle: 0 }
-  signals["CS2"] = { id: "CS2", at: p(770, PLAT_Y[4] + 24), dir: "UP", kind: "shunt", protects: "PLAT_4", facingAngle: 0 }
+  // Platform OUT signals (right end, after platform, for UP departures)
+  for (let i = 1; i <= 6; i++) {
+    signals[`P${i}_OUT`] = {
+      id: `P${i}_OUT`,
+      at: p(PLAT_X_END + 40, PLAT_Y[i] - 26),
+      dir: "UP",
+      kind: "starter",
+      protects: `PLAT_${i}`,
+      facingAngle: 0,
+    }
+  }
 
-  // ---------------------------------------------------------------------------
-  // Platforms
-  // ---------------------------------------------------------------------------
+  // Exit signals: UP_OUT_1 (on UP main right end) and DN_IN_1 (on DN main left end, for LEFT exit direction departures)
+  signals["XR_UP"] = { id: "XR_UP", at: p(2420, UP_MAIN_Y - 34), dir: "UP", kind: "home", protects: "AR_UP2", facingAngle: 0 }
+  signals["XR_DN"] = { id: "XR_DN", at: p(300, DN_MAIN_Y + 34), dir: "DOWN", kind: "home", protects: "AL_DN2", facingAngle: Math.PI }
+
+  // =============== PLATFORMS ===============
   const platforms: PlatformDef[] = []
   for (let i = 1; i <= 6; i++) {
     platforms.push({
@@ -174,93 +279,394 @@ export function buildLayout(): Layout {
     })
   }
 
-  // ---------------------------------------------------------------------------
-  // Routes (arrival from left, departure to right)
-  // ---------------------------------------------------------------------------
+  // =============== ROUTES ===============
   const routes: Record<string, RouteDef> = {}
 
-  for (let k = 1; k <= 6; k++) {
-    // Arrival route: AL1, AL2, THL_1..THL_{k-1}, LEADL_k, PLAT_k
-    const arrBlocks = ["AL1", "AL2"]
-    const arrPoints: RouteDef["points"] = []
-    for (let i = 1; i < k; i++) {
-      arrBlocks.push(`THL_${i}`)
-      arrPoints.push({ id: `PL_${i}`, state: "NORMAL" })
+  // Helper: upArrivalBlocks(k): returns [AL_UP1, AL_UP2, ..., PLAT_k]
+  function upArrival(k: number): { blocks: string[]; points: RouteDef["points"] } {
+    if (k === 1) {
+      return {
+        blocks: ["AL_UP1", "AL_UP2", "U_MID_A", "U_L_P1", "PLAT_1"],
+        points: [
+          { id: "PU_A", state: "REVERSE" }, // diverge to U_MID_A mid-ladder
+          { id: "PU_B", state: "REVERSE" }, // diverge up for P1 off mid ladder
+        ],
+      }
     }
-    arrBlocks.push(`LEADL_${k}`, `PLAT_${k}`)
-    arrPoints.push({ id: `PL_${k}`, state: "REVERSE" })
-    const arrBuilt = buildRoutePoly(arrBlocks, blocks)
-    const platRange = arrBuilt.ranges.find((r) => r.blockId === `PLAT_${k}`)!
-    routes[`ARR_P${k}`] = {
-      id: `ARR_P${k}`,
-      kind: "ARR",
-      platform: k,
-      from: "HL",
-      to: `SP${k}`,
-      dir: "UP",
-      blocks: arrBlocks,
-      points: arrPoints,
-      poly: arrBuilt.poly,
-      ranges: arrBuilt.ranges,
-      stopS: platRange.start + (platRange.end - platRange.start) * 0.62,
+    if (k === 2) {
+      return {
+        blocks: ["AL_UP1", "AL_UP2", "U_MID_A", "U_L_P2", "PLAT_2"],
+        points: [
+          { id: "PU_A", state: "REVERSE" },
+          { id: "PU_B", state: "NORMAL" }, // straight along mid to P2
+        ],
+      }
     }
-
-    // Departure route: PLAT_k, LEADR_k, THR_{k-1}..THR_1, AR2, AR1
-    const depBlocks = [`PLAT_${k}`, `LEADR_${k}`]
-    const depPoints: RouteDef["points"] = [{ id: `PR_${k}`, state: "REVERSE" }]
-    for (let i = k - 1; i >= 1; i--) {
-      depBlocks.push(`THR_${i}`)
-      depPoints.push({ id: `PR_${i}`, state: "NORMAL" })
+    if (k === 3) {
+      return {
+        blocks: ["AL_UP1", "AL_UP2", "U_TH_A", "U_TH_C", "U_L_P3", "PLAT_3"],
+        points: [
+          { id: "PU_A", state: "NORMAL" },
+          { id: "PU_X", state: "NORMAL" }, // straight onto P3 (main)
+        ],
+      }
     }
-    depBlocks.push("AR2", "AR1")
-    const depBuilt = buildRoutePoly(depBlocks, blocks)
-    routes[`DEP_P${k}`] = {
-      id: `DEP_P${k}`,
-      kind: "DEP",
-      platform: k,
-      from: `SP${k}`,
-      to: "DR",
-      dir: "UP",
-      blocks: depBlocks,
-      points: depPoints,
-      poly: depBuilt.poly,
-      ranges: depBuilt.ranges,
+    if (k === 4) {
+      return {
+        blocks: ["AL_UP1", "AL_UP2", "U_TH_A", "U_TH_C", "XOVER_U2D", "D_TH_C", "D_L_P4", "PLAT_4"],
+        points: [
+          { id: "PU_A", state: "NORMAL" },
+          { id: "PU_X", state: "REVERSE" }, // crossover down
+          { id: "PD_X", state: "REVERSE" },
+        ],
+      }
+    }
+    if (k === 5) {
+      return {
+        blocks: ["AL_UP1", "AL_UP2", "U_TH_A", "U_TH_C", "XOVER_U2D", "D_TH_A", "D_MID_A", "D_L_P5", "PLAT_5"],
+        points: [
+          { id: "PU_A", state: "NORMAL" },
+          { id: "PU_X", state: "REVERSE" },
+          { id: "PD_X", state: "REVERSE" },
+          { id: "PD_A", state: "REVERSE" }, // diverge to D_MID_A
+          { id: "PD_B", state: "NORMAL" },  // mid straight onto P5
+        ],
+      }
+    }
+    return {
+      blocks: ["AL_UP1", "AL_UP2", "U_TH_A", "U_TH_C", "XOVER_U2D", "D_TH_A", "D_MID_A", "D_L_P6", "PLAT_6"],
+      points: [
+        { id: "PU_A", state: "NORMAL" },
+        { id: "PU_X", state: "REVERSE" },
+        { id: "PD_X", state: "REVERSE" },
+        { id: "PD_A", state: "REVERSE" },
+        { id: "PD_B", state: "REVERSE" }, // diverge lower down to P6
+      ],
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Through / running lines (independent of platform interlocking).
-  // AI passenger + freight services loop continuously on these to keep the
-  // station busy. UP = rightbound (top), DN = leftbound (bottom).
-  // ---------------------------------------------------------------------------
-  const THRU_UP_Y = 92
-  const THRU_DN_Y = 604
-  const throughLines: ThroughLine[] = [
-    {
-      id: "UP_MAIN",
-      dir: "UP",
-      y: THRU_UP_Y,
-      poly: makePolyline([p(-260, THRU_UP_Y), p(WORLD_W + 260, THRU_UP_Y)]),
-      label: "UP THROUGH LINE",
-    },
-    {
-      id: "DN_MAIN",
-      dir: "DOWN",
-      y: THRU_DN_Y,
-      poly: makePolyline([p(WORLD_W + 260, THRU_DN_Y), p(-260, THRU_DN_Y)]),
-      label: "DN THROUGH LINE",
-    },
-  ]
+  // Helper: upDepartureBlocks(k): [PLAT_k → exit right via UP main AR_UP1, AR_UP2]
+  function upDeparture(k: number): { blocks: string[]; points: RouteDef["points"] } {
+    if (k === 1) {
+      return {
+        blocks: ["PLAT_1", "R_U_P1", "R_U_MID", "R_U_TH_A", "AR_UP1", "AR_UP2"],
+        points: [
+          { id: "RU_B", state: "REVERSE" }, // P1 up-converge
+          { id: "RU_A", state: "REVERSE" }, // mid-ladder to main
+        ],
+      }
+    }
+    if (k === 2) {
+      return {
+        blocks: ["PLAT_2", "R_U_P2", "R_U_MID", "R_U_TH_A", "AR_UP1", "AR_UP2"],
+        points: [
+          { id: "RU_B", state: "NORMAL" }, // P2 straight
+          { id: "RU_A", state: "REVERSE" },
+        ],
+      }
+    }
+    if (k === 3) {
+      return {
+        blocks: ["PLAT_3", "R_U_P3", "R_U_TH_C", "R_U_TH_A", "AR_UP1", "AR_UP2"],
+        points: [
+          { id: "RU_X", state: "NORMAL" },
+          { id: "RU_A", state: "NORMAL" },
+        ],
+      }
+    }
+    if (k === 4) {
+      return {
+        blocks: ["PLAT_4", "R_D_P4", "R_D_TH_C", "R_XOVER_D2U", "R_U_TH_C", "R_U_TH_A", "AR_UP1", "AR_UP2"],
+        points: [
+          { id: "RD_X", state: "REVERSE" },
+          { id: "RU_X", state: "REVERSE" },
+          { id: "RU_A", state: "NORMAL" },
+        ],
+      }
+    }
+    if (k === 5) {
+      return {
+        blocks: ["PLAT_5", "R_D_P5", "R_D_MID", "R_D_TH_A", "R_D_TH_C", "R_XOVER_D2U", "R_U_TH_C", "R_U_TH_A", "AR_UP1", "AR_UP2"],
+        points: [
+          { id: "RD_B", state: "NORMAL" }, // P5 straight
+          { id: "RD_A", state: "REVERSE" },
+          { id: "RD_X", state: "REVERSE" },
+          { id: "RU_X", state: "REVERSE" },
+          { id: "RU_A", state: "NORMAL" },
+        ],
+      }
+    }
+    return {
+      blocks: ["PLAT_6", "R_D_P6", "R_D_MID", "R_D_TH_A", "R_D_TH_C", "R_XOVER_D2U", "R_U_TH_C", "R_U_TH_A", "AR_UP1", "AR_UP2"],
+      points: [
+        { id: "RD_B", state: "REVERSE" }, // P6 low diverge
+        { id: "RD_A", state: "REVERSE" },
+        { id: "RD_X", state: "REVERSE" },
+        { id: "RU_X", state: "REVERSE" },
+        { id: "RU_A", state: "NORMAL" },
+      ],
+    }
+  }
 
+  // Helper: dnArrivalBlocks(k) — RIGHT to LEFT direction entry, into PLAT_k
+  function dnArrival(k: number): { blocks: string[]; points: RouteDef["points"] } {
+    if (k === 6) {
+      return {
+        blocks: ["AR_DN2", "AR_DN1", "R_D_MID", "R_D_P6", "PLAT_6"],
+        points: [
+          { id: "RD_A", state: "REVERSE" },
+          { id: "RD_B", state: "REVERSE" }, // P6 lowest diverge
+        ],
+      }
+    }
+    if (k === 5) {
+      return {
+        blocks: ["AR_DN2", "AR_DN1", "R_D_MID", "R_D_P5", "PLAT_5"],
+        points: [
+          { id: "RD_A", state: "REVERSE" },
+          { id: "RD_B", state: "NORMAL" }, // P5 straight from mid
+        ],
+      }
+    }
+    if (k === 4) {
+      return {
+        blocks: ["AR_DN2", "AR_DN1", "R_D_TH_A", "R_D_TH_C", "R_D_P4", "PLAT_4"],
+        points: [
+          { id: "RD_A", state: "NORMAL" },
+          { id: "RD_X", state: "NORMAL" },
+        ],
+      }
+    }
+    if (k === 3) {
+      return {
+        blocks: ["AR_DN2", "AR_DN1", "R_D_TH_A", "R_D_TH_C", "R_XOVER_D2U", "R_U_TH_C", "R_U_P3", "PLAT_3"],
+        points: [
+          { id: "RD_A", state: "NORMAL" },
+          { id: "RD_X", state: "REVERSE" },
+          { id: "RU_X", state: "REVERSE" },
+        ],
+      }
+    }
+    if (k === 2) {
+      return {
+        blocks: ["AR_DN2", "AR_DN1", "R_D_TH_A", "R_D_TH_C", "R_XOVER_D2U", "R_U_TH_C", "R_U_TH_A", "R_U_MID", "R_U_P2", "PLAT_2"],
+        points: [
+          { id: "RD_A", state: "NORMAL" },
+          { id: "RD_X", state: "REVERSE" },
+          { id: "RU_X", state: "REVERSE" },
+          { id: "RU_A", state: "REVERSE" },
+          { id: "RU_B", state: "NORMAL" }, // P2 straight
+        ],
+      }
+    }
+    return {
+      blocks: ["AR_DN2", "AR_DN1", "R_D_TH_A", "R_D_TH_C", "R_XOVER_D2U", "R_U_TH_C", "R_U_TH_A", "R_U_MID", "R_U_P1", "PLAT_1"],
+      points: [
+        { id: "RD_A", state: "NORMAL" },
+        { id: "RD_X", state: "REVERSE" },
+        { id: "RU_X", state: "REVERSE" },
+        { id: "RU_A", state: "REVERSE" },
+        { id: "RU_B", state: "REVERSE" }, // P1 diverge up
+      ],
+    }
+  }
+
+  // Helper: dnDepartureBlocks(k) — PLAT_k LEFT exit via DN main → AL_DN2, AL_DN1
+  function dnDeparture(k: number): { blocks: string[]; points: RouteDef["points"] } {
+    if (k === 6) {
+      return {
+        blocks: ["PLAT_6", "D_L_P6", "D_MID_A", "D_TH_A", "AL_DN2", "AL_DN1"],
+        points: [
+          { id: "PD_B", state: "REVERSE" },
+          { id: "PD_A", state: "REVERSE" },
+        ],
+      }
+    }
+    if (k === 5) {
+      return {
+        blocks: ["PLAT_5", "D_L_P5", "D_MID_A", "D_TH_A", "AL_DN2", "AL_DN1"],
+        points: [
+          { id: "PD_B", state: "NORMAL" },
+          { id: "PD_A", state: "REVERSE" },
+        ],
+      }
+    }
+    if (k === 4) {
+      return {
+        blocks: ["PLAT_4", "D_L_P4", "D_TH_C", "D_TH_A", "AL_DN2", "AL_DN1"],
+        points: [
+          { id: "PD_X", state: "NORMAL" },
+          { id: "PD_A", state: "NORMAL" },
+        ],
+      }
+    }
+    if (k === 3) {
+      return {
+        blocks: ["PLAT_3", "U_L_P3", "U_TH_C", "XOVER_D2U", "D_TH_C", "D_TH_A", "AL_DN2", "AL_DN1"],
+        points: [
+          { id: "PU_X", state: "REVERSE" },
+          { id: "PD_X", state: "REVERSE" },
+          { id: "PD_A", state: "NORMAL" },
+        ],
+      }
+    }
+    if (k === 2) {
+      return {
+        blocks: ["PLAT_2", "U_L_P2", "U_MID_A", "U_TH_A", "U_TH_C", "XOVER_D2U", "D_TH_C", "D_TH_A", "AL_DN2", "AL_DN1"],
+        points: [
+          { id: "PU_B", state: "NORMAL" },
+          { id: "PU_A", state: "REVERSE" },
+          { id: "PU_X", state: "REVERSE" },
+          { id: "PD_X", state: "REVERSE" },
+          { id: "PD_A", state: "NORMAL" },
+        ],
+      }
+    }
+    return {
+      blocks: ["PLAT_1", "U_L_P1", "U_MID_A", "U_TH_A", "U_TH_C", "XOVER_D2U", "D_TH_C", "D_TH_A", "AL_DN2", "AL_DN1"],
+      points: [
+        { id: "PU_B", state: "REVERSE" },
+        { id: "PU_A", state: "REVERSE" },
+        { id: "PU_X", state: "REVERSE" },
+        { id: "PD_X", state: "REVERSE" },
+        { id: "PD_A", state: "NORMAL" },
+      ],
+    }
+  }
+
+  // UP ARRIVAL
+  for (let k = 1; k <= 6; k++) {
+    const { blocks: b, points: pts } = upArrival(k)
+    const built = buildRoutePoly(b, blocks)
+    const pr = built.ranges.find((r) => r.blockId === `PLAT_${k}`)!
+    routes[`ARR_U_P${k}`] = {
+      id: `ARR_U_P${k}`,
+      kind: "ARR",
+      platform: k,
+      from: "HL_UP",
+      to: `P${k}_OUT`,
+      dir: "UP",
+      blocks: b,
+      points: pts,
+      poly: built.poly,
+      ranges: built.ranges,
+      stopS: pr.start + (pr.end - pr.start) * 0.62,
+    }
+  }
+
+  // UP DEPARTURE
+  for (let k = 1; k <= 6; k++) {
+    const { blocks: b, points: pts } = upDeparture(k)
+    const built = buildRoutePoly(b, blocks)
+    routes[`DEP_U_P${k}`] = {
+      id: `DEP_U_P${k}`,
+      kind: "DEP",
+      platform: k,
+      from: `P${k}_OUT`,
+      to: "XR_UP",
+      dir: "UP",
+      blocks: b,
+      points: pts,
+      poly: built.poly,
+      ranges: built.ranges,
+    }
+  }
+
+  // DN ARRIVAL
+  for (let k = 1; k <= 6; k++) {
+    const { blocks: b, points: pts } = dnArrival(k)
+    const built = buildRoutePoly(b, blocks)
+    const pr = built.ranges.find((r) => r.blockId === `PLAT_${k}`)!
+    routes[`ARR_D_P${k}`] = {
+      id: `ARR_D_P${k}`,
+      kind: "ARR",
+      platform: k,
+      from: "HL_DN",
+      to: `P${k}_IN`,
+      dir: "DOWN",
+      blocks: b,
+      points: pts,
+      poly: built.poly,
+      ranges: built.ranges,
+      stopS: pr.start + (pr.end - pr.start) * 0.38,
+    }
+  }
+
+  // DN DEPARTURE
+  for (let k = 1; k <= 6; k++) {
+    const { blocks: b, points: pts } = dnDeparture(k)
+    const built = buildRoutePoly(b, blocks)
+    routes[`DEP_D_P${k}`] = {
+      id: `DEP_D_P${k}`,
+      kind: "DEP",
+      platform: k,
+      from: `P${k}_IN`,
+      to: "XR_DN",
+      dir: "DOWN",
+      blocks: b,
+      points: pts,
+      poly: built.poly,
+      ranges: built.ranges,
+    }
+  }
+
+  // THRU_UP (UP expresses)
+  {
+    const b = ["AL_UP1", "AL_UP2", "U_TH_A", "U_TH_C", "THRU_UP", "R_U_TH_C", "R_U_TH_A", "AR_UP1", "AR_UP2"]
+    const built = buildRoutePoly(b, blocks)
+    routes["THRU_UP"] = {
+      id: "THRU_UP",
+      kind: "THRU",
+      platform: 0,
+      from: "HL_UP",
+      to: "XR_UP",
+      dir: "UP",
+      blocks: b,
+      points: [
+        { id: "PU_A", state: "NORMAL" },
+        { id: "PU_X", state: "NORMAL" },
+        { id: "RU_X", state: "NORMAL" },
+        { id: "RU_A", state: "NORMAL" },
+      ],
+      poly: built.poly,
+      ranges: built.ranges,
+      through: true,
+    }
+  }
+  // THRU_DN (DN expresses)
+  {
+    const b = ["AR_DN2", "AR_DN1", "R_D_TH_A", "R_D_TH_C", "THRU_DN", "D_TH_C", "D_TH_A", "AL_DN2", "AL_DN1"]
+    const built = buildRoutePoly(b, blocks)
+    routes["THRU_DN"] = {
+      id: "THRU_DN",
+      kind: "THRU",
+      platform: 0,
+      from: "HL_DN",
+      to: "XR_DN",
+      dir: "DOWN",
+      blocks: b,
+      points: [
+        { id: "RD_A", state: "NORMAL" },
+        { id: "RD_X", state: "NORMAL" },
+        { id: "PD_X", state: "NORMAL" },
+        { id: "PD_A", state: "NORMAL" },
+      ],
+      poly: built.poly,
+      ranges: built.ranges,
+      through: true,
+    }
+  }
+
+  for (const id in blocks) blocks[id].length = blocks[id].poly.length
   return {
-    worldW: WORLD_W,
-    worldH: WORLD_H,
+    width: W,
+    height: 720,
+    upMainY: UP_MAIN_Y,
+    dnMainY: DN_MAIN_Y,
     blocks,
     points,
     signals,
     platforms,
     routes,
-    throughLines,
-    stationName: "Railway Interlocking Simulation Jn",
   }
 }

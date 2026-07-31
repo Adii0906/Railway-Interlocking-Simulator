@@ -1,6 +1,6 @@
 "use client"
 
-import { Pause, Play, Moon, Sun, RotateCcw, Zap, Cpu, Gauge, TrainFront } from "lucide-react"
+import { Pause, Play, Moon, Sun, RotateCcw, Zap, Cpu, Gauge, TrainFront, Volume2, VolumeX } from "lucide-react"
 import { CtrlButton } from "./panel"
 import type { SimSnapshot } from "@/hooks/use-simulation"
 
@@ -18,6 +18,9 @@ export function CommandBar({
     toggleAuto: () => void
     toggleOverride: () => void
     reset: () => void
+    toggleMute: () => void
+    setVolume: (v: number) => void
+    unlockAudio: () => void
   }
 }) {
   return (
@@ -78,6 +81,39 @@ export function CommandBar({
           <RotateCcw className="h-3.5 w-3.5" />
           Reset
         </CtrlButton>
+      </div>
+
+      {/* Audio controls */}
+      <div className="flex items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 py-1">
+        <button
+          type="button"
+          onClick={async () => {
+            await actions.unlockAudio()
+            actions.toggleMute()
+          }}
+          className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          title={snap.muted ? "Unmute horn" : "Mute horn"}
+        >
+          {snap.muted ? <VolumeX className="h-3.5 w-3.5 text-destructive" /> : <Volume2 className="h-3.5 w-3.5 text-chart-3" />}
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          value={snap.muted ? 0 : snap.volume}
+          onChange={(e) => {
+            const v = Number(e.target.value)
+            actions.setVolume(v)
+            if (v > 0 && snap.muted) actions.toggleMute()
+          }}
+          onClick={actions.unlockAudio}
+          className="h-1 w-24 cursor-pointer accent-primary"
+          aria-label="Volume"
+        />
+        <span className="w-7 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+          {Math.round((snap.muted ? 0 : snap.volume) * 100)}
+        </span>
       </div>
 
       <div className="ml-auto flex items-center gap-3 text-[11px]">

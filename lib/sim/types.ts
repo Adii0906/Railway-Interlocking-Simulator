@@ -25,81 +25,73 @@ export type TrainStatus =
   | "CLEARED"
   | "WAITING"
 
-// A track block == a track circuit. It has geometry and an occupancy flag.
 export interface Block {
   id: string
   poly: Polyline
   label?: boolean
-  kind: "approach" | "throat" | "lead" | "platform" | "crossover"
+  length: number
+  kind: "approach" | "throat" | "lead" | "platform" | "crossover" | "mainline"
+  occupied: boolean
+  lockedBy: string | null
 }
 
 export interface PointDef {
   id: string
-  at: Pt // pivot location for rendering
-  // geometry of the two blades for rendering
+  at: Pt
   normalTip: Pt
   reverseTip: Pt
+  state?: "NORMAL" | "REVERSE"
+  moving?: boolean
+  lockedBy?: string | null
 }
+
+export type Point = PointDef
 
 export interface SignalDef {
   id: string
   at: Pt
   dir: Direction
   kind: "distant" | "home" | "starter" | "shunt"
-  // the block this signal reads for its own occupancy protection
   protects?: string
-  facingAngle: number // radians, direction the signal head points/reads toward
+  facingAngle: number
 }
 
 export interface PlatformDef {
   id: string
-  index: number // 1..6
+  index: number
   blockId: string
   y: number
   xStart: number
   xEnd: number
   lengthM: number
-  // arc-length along an arrival route where the train head should stop
   isMain: boolean
 }
 
-// A route is an ordered path (concatenated block polylines) plus interlocking data.
 export interface RouteDef {
   id: string
-  kind: "ARR" | "DEP"
+  kind: "ARR" | "DEP" | "THRU"
   platform: number
-  from: string // entry signal id
-  to: string // exit signal id (destination reference)
+  from: string
+  to: string
   dir: Direction
-  blocks: string[] // ordered block ids used by this route
+  blocks: string[]
   points: { id: string; state: "NORMAL" | "REVERSE" }[]
-  // full centerline polyline of the route (built at layout time)
   poly: Polyline
-  // arc-length ranges mapping to block ids for occupancy resolution
   ranges: { blockId: string; start: number; end: number }[]
-  stopS?: number // where a train should stop (platform center) for ARR routes
-}
-
-// A through / running line that bypasses the platforms. AI trains loop on these
-// continuously; they are completely independent of the platform interlocking.
-export interface ThroughLine {
-  id: string
-  dir: Direction // UP = travelling right, DOWN = travelling left
-  poly: Polyline
-  y: number
-  label: string
+  stopS?: number
+  through?: boolean
 }
 
 export interface Layout {
-  worldW: number
-  worldH: number
+  width: number
+  height: number
+  upMainY: number
+  dnMainY: number
   blocks: Record<string, Block>
   points: Record<string, PointDef>
   signals: Record<string, SignalDef>
   platforms: PlatformDef[]
   routes: Record<string, RouteDef>
-  throughLines: ThroughLine[]
-  stationName: string
 }
 
 export interface LogEntry {

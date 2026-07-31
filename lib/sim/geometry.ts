@@ -84,3 +84,33 @@ export function concatPolylines(parts: Pt[][]): Pt[] {
   }
   return out
 }
+
+interface BlockLike { poly: { pts: Pt[] } }
+export function orientChain<T extends BlockLike>(chain: string[], blocks: Record<string, T>): { blockId: string; rev: boolean }[] {
+  const oriented: { blockId: string; rev: boolean }[] = []
+  if (chain.length === 0) return oriented
+  oriented.push({ blockId: chain[0], rev: false })
+
+  const tailPoint = (o: { blockId: string; rev: boolean }): Pt => {
+    const poly = blocks[o.blockId].poly.pts
+    return o.rev ? poly[0] : poly[poly.length - 1]
+  }
+  const headPoint = (poly: Pt[], rev: boolean): Pt => (rev ? poly[poly.length - 1] : poly[0])
+
+  for (let i = 1; i < chain.length; i++) {
+    const prev = oriented[i - 1]
+    const tail = tailPoint(prev)
+    const current = blocks[chain[i]]
+    if (!current) {
+      oriented.push({ blockId: chain[i], rev: false })
+      continue
+    }
+    const headFwd = headPoint(current.poly.pts, false)
+    const headRev = headPoint(current.poly.pts, true)
+    const dFwd = (tail.x - headFwd.x) ** 2 + (tail.y - headFwd.y) ** 2
+    const dRev = (tail.x - headRev.x) ** 2 + (tail.y - headRev.y) ** 2
+    oriented.push({ blockId: chain[i], rev: dRev < dFwd })
+  }
+  return oriented
+}
+
