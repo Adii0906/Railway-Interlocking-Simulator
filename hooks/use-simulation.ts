@@ -28,8 +28,11 @@ export interface SimSnapshot {
     totalDwell: number
     through: boolean
     dir: "LEFT" | "RIGHT"
+    stabled: boolean
+    yardSiding: string | null
   }[]
   platforms: { index: number; status: string; closed: boolean; isMain: boolean }[]
+  yardSidings: { id: string; label: string; blockId: string; section: string; purpose: string; occupied: boolean }[]
   signals: { id: string; aspect: string; kind: string }[]
   points: { id: string; state: string; moving: boolean; locked: string | null }[]
   activeRoutes: string[]
@@ -42,7 +45,9 @@ export interface SimSnapshot {
     activeRoutes: number
     occupiedBlocks: number
     through: number
+    stabled: number
   }
+  zoom: number
 }
 
 export function useSimulation() {
@@ -60,14 +65,13 @@ export function useSimulation() {
   const [snapshot, setSnapshot] = useState<SimSnapshot | null>(null)
   const [selected, setSelected] = useState<Selection | null>(null)
   const hoverRef = useRef<Selection | null>(null)
-  const [muted, setMuted] = useState(false)
-  const [volume, setVolume] = useState(0.65)
 
   if (!engineRef.current) engineRef.current = new Engine()
   if (!audioRef.current) audioRef.current = new AudioManager()
 
   const buildSnapshot = useCallback((): SimSnapshot => {
     const eng = engineRef.current!
+    const renderer = rendererRef.current
     const occupiedBlocks = Object.values(eng.occupancy).filter((v) => v.length > 0).length
     return {
       clock: eng.clockString(),
@@ -89,14 +93,24 @@ export function useSimulation() {
         emergency: t.emergency,
         dwell: Math.max(0, t.dwellRemaining),
         totalDwell: t.totalDwell,
-        through: t.targetPlatform === 0,
+        through: t.targetPlatform === 0 && !t.yardSiding,
         dir: t.spawnDir,
+        stabled: t.status === "STABLED",
+        yardSiding: t.yardSiding,
       })),
       platforms: eng.layout.platforms.map((p) => ({
         index: p.index,
         status: eng.platformStatus(p.index),
         closed: eng.closedPlatforms.has(p.index),
         isMain: p.isMain,
+      })),
+      yardSidings: (eng.layout.yardSidings ?? []).map((s) => ({
+        id: s.id,
+        label: s.label,
+        blockId: s.blockId,
+        section: s.section,
+        purpose: s.purpose,
+        occupied: (eng.occupancy[s.blockId] || []).length > 0,
       })),
       signals: Object.values(eng.layout.signals).map((s) => ({
         id: s.id,
@@ -110,7 +124,7 @@ export function useSimulation() {
         locked: p.lockedBy,
       })),
       activeRoutes: Array.from(eng.activeRoutes.keys()),
-      log: eng.log.slice(-80).reverse(),
+      log: eng.log.slice(-100).reverse(),
       stats: {
         total: eng.trains.length,
         running: eng.trains.filter((t) => t.speed > 1).length,
@@ -118,8 +132,10 @@ export function useSimulation() {
         conflicts: conflictsRef.current,
         activeRoutes: eng.activeRoutes.size,
         occupiedBlocks,
-        through: eng.trains.filter((t) => t.targetPlatform === 0).length,
+        through: eng.trains.filter((t) => t.targetPlatform === 0 && !t.yardSiding).length,
+        stabled: eng.trains.filter((t) => t.status === "STABLED").length,
       },
+      zoom: renderer?.zoom ?? 1,
     }
   }, [])
 
@@ -131,13 +147,9 @@ export function useSimulation() {
     if (events.length <= lastAudioLenRef.current) return
     const newEvents: AudioEvent[] = events.slice(lastAudioLenRef.current)
     lastAudioLenRef.current = events.length
-    // de-duplicate within a short window in case of engine repeats
-    for (const ev of newEvents) {
-      audio.play(ev.trainId, ev.kind)
-    }
+    for (const ev of newEvents) audio.play(ev.trainId, ev.kind)
   }, [])
 
-  // main loop
   useEffect(() => {
     const loop = (now: number) => {
       const eng = engineRef.current!
@@ -145,7 +157,6 @@ export function useSimulation() {
       const dt = (now - lastRef.current) / 1000
       lastRef.current = now
 
-      const clearedBefore = eng.trains.filter((t) => t.finished).length
       eng.update(dt)
 
       const newEntries = eng.log.slice(lastLogLenRef.current)
@@ -186,7 +197,6 @@ export function useSimulation() {
       const r = rendererRef.current
       const canvas = canvasRef.current
       if (!r || !canvas) return
-      // unlock audio on first user gesture (iOS/Safari)
       audioRef.current?.unlock().catch(() => {})
       const rect = canvas.getBoundingClientRect()
       const sx = e.clientX - rect.left
@@ -207,8 +217,14 @@ export function useSimulation() {
     togglePause: () => { eng.paused = !eng.paused },
     setSpeed: (m: number) => { eng.speedMul = m },
     toggleNight: () => { eng.night = !eng.night },
-    toggleAuto: () => { eng.autoMode = !eng.autoMode; eng.addLog(`Auto-route mode ${eng.autoMode ? "ENABLED" : "DISABLED"}`, "warn") },
-    toggleOverride: () => { eng.overrideMode = !eng.overrideMode; eng.addLog(`Override mode ${eng.overrideMode ? "ENABLED — interlocking bypassed" : "disabled"}`, eng.overrideMode ? "error" : "info") },
+    toggleAuto: () => {
+      eng.autoMode = !eng.autoMode
+      eng.addLog(`Auto-route mode ${eng.autoMode ? "ENABLED" : "DISABLED"}`, "warn")
+    },
+    toggleOverride: () => {
+      eng.overrideMode = !eng.overrideMode
+      eng.addLog(`Override mode ${eng.overrideMode ? "ENABLED — interlocking bypassed" : "disabled"}`, eng.overrideMode ? "error" : "info")
+    },
     spawn: (type: TrainType, platform: number, dir: "LEFT" | "RIGHT" = "LEFT") => eng.spawnTrain(type, platform, dir),
     setRoute: (id: string) => eng.setRoute(id, undefined, eng.overrideMode),
     cancelRoute: (id: string) => eng.cancelRoute(id),
@@ -217,6 +233,7 @@ export function useSimulation() {
     holdTrain: (id: string, h: boolean) => eng.holdTrain(id, h),
     emergencyStop: (id: string, on: boolean) => eng.emergencyStop(id, on),
     removeTrain: (id: string) => eng.removeTrain(id),
+    resetView: () => rendererRef.current?.resetView(),
     reset: () => {
       eng.reset()
       clearedRef.current = 0
@@ -229,16 +246,22 @@ export function useSimulation() {
       const am = audioRef.current
       if (!am) return
       am.setMuted(!am.muted)
-      setMuted(am.muted)
     },
     setVolume: (v: number) => {
       const am = audioRef.current
       if (!am) return
       am.setVolume(v)
-      setVolume(am.volume)
     },
-    unlockAudio: async () => {
-      await audioRef.current?.unlock()
+    unlockAudio: async () => { await audioRef.current?.unlock() },
+    zoomIn: () => {
+      const r = rendererRef.current
+      if (!r) return
+      r.zoom = Math.min(8, r.zoom * 1.2)
+    },
+    zoomOut: () => {
+      const r = rendererRef.current
+      if (!r) return
+      r.zoom = Math.max(0.25, r.zoom / 1.2)
     },
   }
 

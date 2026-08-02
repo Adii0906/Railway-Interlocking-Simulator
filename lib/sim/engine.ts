@@ -1,11 +1,10 @@
 import { buildLayout } from "./layout"
-import { sampleAt, type Polyline } from "./geometry"
+import { sampleAt, makePolyline, type Polyline } from "./geometry"
 import { Train, TRAIN_PRESETS } from "./train"
 import type {
   Layout,
   LogEntry,
   PlatformStatus,
-  PointState,
   RouteDef,
   SignalAspect,
   TrainType,
@@ -53,11 +52,13 @@ const POINT_SPEED = 2.6
 
 const SPEED_CAP: Record<string, number> = {
   mainline: 89,
-  approach: 89,
-  throat: 17,
-  lead: 17,
+  approach:  89,
+  throat:    17,
+  lead:      17,
   crossover: 17,
-  platform: 33,
+  platform:  33,
+  yard:      11,
+  headshunt:  5,
 }
 
 export class Engine {
@@ -80,9 +81,13 @@ export class Engine {
   releasing: ReleaseAnim[] = []
   audioEvents: AudioEvent[] = []
   private trainCounter = 12900
-  private spawnQueue: { type: TrainType; platform: number; dir: "LEFT" | "RIGHT"; through?: boolean }[] = []
+  private spawnQueue: { type: TrainType; platform: number; dir: "LEFT" | "RIGHT" }[] = []
   closedPlatforms: Set<number> = new Set()
-  private autoSpawnTimer = 8
+
+  // Camera state (managed externally via renderer but stored here for snapshot)
+  camX = 0
+  camY = 0
+  camScale = 1
 
   constructor() {
     this.layout = buildLayout()
@@ -90,9 +95,9 @@ export class Engine {
       this.points[id] = { state: "NORMAL", target: "NORMAL", anim: 0, moving: false, lockedBy: null }
     }
     for (const id of Object.keys(this.layout.signals)) this.signalAspect[id] = "RED"
-    this.addLog("System initialised — Railway Interlocking Simulation Jn", "info")
-    this.addLog("Interlocking online. Awaiting dispatcher input.", "info")
-    this.addLog("Up Main & Down Main lines connected to 6 platforms via interlocking.", "info")
+    this.addLog("System initialised — Interlocking Junction EI v2.0", "info")
+    this.addLog("UP Main & DN Main connected to 8 platforms via Electronic Interlocking.", "info")
+    this.addLog("Upper Loco Yard and Lower Depot Yard online.", "info")
     this.setupDefaultScenario()
   }
 
@@ -105,91 +110,97 @@ export class Engine {
     this.releasing = []
     this.audioEvents = []
 
+    // Reset all points to NORMAL
     for (const id of Object.keys(this.points)) {
       const pt = this.points[id]
-      pt.target = pt.state
+      pt.state = "NORMAL"
+      pt.target = "NORMAL"
+      pt.anim = 0
       pt.moving = false
       pt.lockedBy = null
-      pt.anim = pt.state === "REVERSE" ? 1 : 0
     }
 
-    const safeStates: Record<string, "NORMAL" | "REVERSE"> = {
-      PU_A: "REVERSE",
-      PU_B: "NORMAL",
-      PU_X: "NORMAL",
-      PD_A: "NORMAL",
-      PD_B: "NORMAL",
-      PD_X: "NORMAL",
-      RU_B: "NORMAL",
-      RU_A: "NORMAL",
-      RU_X: "NORMAL",
-      RD_B: "NORMAL",
-      RD_A: "NORMAL",
-      RD_X: "NORMAL",
-    }
-    for (const [id, state] of Object.entries(safeStates)) {
-      const pt = this.points[id]
-      if (!pt) continue
-      pt.state = state
-      pt.target = state
-      pt.anim = state === "REVERSE" ? 1 : 0
-      pt.moving = false
-    }
-
+    // ── Place a departing PASSENGER train at Platform 3 ──────────────
     const dep3 = this.layout.routes["DEP_U_P3"]
-    const departing = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 3, "LEFT")
-    const platRange3 = dep3.ranges.find((r) => r.blockId === "PLAT_3")!
-    departing.assignRoute(dep3, platRange3.start + (platRange3.end - platRange3.start) * 0.72)
-    departing.status = "DEPARTING"
-    departing.speed = 4
-    this.trains.push(departing)
-    const depRes = this.setRoute(dep3.id, departing.id)
-    if (!depRes.ok) {
-      this.addLog(`Failed to set departure route ${dep3.id} — ${depRes.reason}`, "error")
+    if (dep3) {
+      const departing = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 3, "LEFT")
+      const platRange3 = dep3.ranges.find((r) => r.blockId === "PLAT_3")
+      if (platRange3) {
+        departing.assignRoute(dep3, platRange3.start + (platRange3.end - platRange3.start) * 0.62)
+        departing.status = "DEPARTING"
+        departing.speed = 4
+        this.trains.push(departing)
+        const res = this.setRoute(dep3.id, departing.id)
+        if (!res.ok) this.addLog(`Dep3 route warn: ${res.reason}`, "warn")
+        const ar = this.activeRoutes.get(dep3.id)
+        if (ar) ar.locked = true
+        this.audioEvents.push({ kind: "HORN_DEPART", trainId: departing.id, at: this.time })
+      }
     }
-    const activeDep = this.activeRoutes.get(dep3.id)
-    if (activeDep) activeDep.locked = true
-    this.audioEvents.push({ kind: "HORN_DEPART", trainId: departing.id, at: this.time })
 
+    // ── Place a PASSENGER train waiting at outer home signal (UP) ────
     const arr4 = this.layout.routes["ARR_U_P4"]
-    const waitingTrain = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 4, "LEFT")
-    const homeSigX = this.layout.signals["HL_UP"].at.x
-    const homeS = this.scanSForX(arr4, homeSigX) - SAFETY
-    waitingTrain.assignRoute(arr4, Math.max(12, homeS - 18))
-    waitingTrain.status = "APPROACHING"
-    waitingTrain.speed = 0
-    this.trains.push(waitingTrain)
+    if (arr4) {
+      const waiting = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 4, "LEFT")
+      const homeSigX = this.layout.signals["HL_UP"]?.at.x ?? 380
+      const homeS = this.scanSForX(arr4, homeSigX) - SAFETY
+      waiting.assignRoute(arr4, Math.max(12, homeS - 20))
+      waiting.status = "APPROACHING"
+      waiting.speed = 0
+      waiting.held = true
+      this.trains.push(waiting)
+    }
 
+    // ── Place a READY PASSENGER at Platform 5 (held) ─────────────────
     const dep5 = this.layout.routes["DEP_U_P5"]
-    const platform5 = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 5, "LEFT")
-    const platRange5 = dep5.ranges.find((r) => r.blockId === "PLAT_5")!
-    platform5.assignRoute(dep5, platRange5.start + (platRange5.end - platRange5.start) * 0.5)
-    platform5.status = "READY"
-    platform5.held = true
-    platform5.speed = 0
-    this.trains.push(platform5)
+    if (dep5) {
+      const plat5 = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 5, "LEFT")
+      const platRange5 = dep5.ranges.find((r) => r.blockId === "PLAT_5")
+      if (platRange5) {
+        plat5.assignRoute(dep5, platRange5.start + (platRange5.end - platRange5.start) * 0.5)
+        plat5.status = "READY"
+        plat5.held = true
+        plat5.speed = 0
+        this.trains.push(plat5)
+      }
+    }
 
-    const dep6 = this.layout.routes["DEP_U_P6"]
-    const platform6 = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 6, "LEFT")
-    const platRange6 = dep6.ranges.find((r) => r.blockId === "PLAT_6")!
-    platform6.assignRoute(dep6, platRange6.start + (platRange6.end - platRange6.start) * 0.5)
-    platform6.status = "READY"
-    platform6.held = true
-    platform6.speed = 0
-    this.trains.push(platform6)
+    // ── Yard trains: place several trains in lower yard sidings ──────
+    this.placeYardTrain("PASSENGER", "LY_S1", 0.7, "Lower Yard – Carriage Stable 1")
+    this.placeYardTrain("FREIGHT",   "LY_S2", 0.6, "Lower Yard – Goods Holding")
+    this.placeYardTrain("PASSENGER", "LY_S3", 0.65,"Lower Yard – Carriage Stable 2")
+    this.placeYardTrain("EXPRESS",   "LY_S4", 0.7, "Lower Yard – Maintenance Bay 1")
+    this.placeYardTrain("LOCO",      "LY_S6", 0.5, "Lower Yard – Loco Holding")
+    this.placeYardTrain("LOCO",      "LY_S7", 0.5, "Lower Yard – Loco Holding 2")
+    this.placeYardTrain("FREIGHT",   "LY_G1", 0.6, "Lower Yard – Goods Line 1")
+
+    // ── Upper yard: place locos in stabling sidings ──────────────────
+    this.placeYardTrain("LOCO", "UY_S1", 0.5, "Upper Yard – Loco Stable 1")
+    this.placeYardTrain("LOCO", "UY_S2", 0.5, "Upper Yard – Loco Stable 2")
 
     this.recomputeOccupancy()
     this.recomputeSignals()
 
-    this.addLog(
-      "Default station scenario loaded — Platform 1 boarding, Platform 3 departing, and one train waiting at the outer home signal.",
-      "info",
-    )
+    this.addLog("Default scenario: P3 departing, P4 waiting at outer home, P5 ready (held).", "info")
+    this.addLog("Lower yard has 7 trains stabled. Upper yard has 2 locos stabled.", "info")
+    this.addLog("Platforms 1, 2 empty — ready for manual operations.", "info")
+  }
+
+  private placeYardTrain(type: TrainType, blockId: string, ratio: number, label: string) {
+    const block = this.layout.blocks[blockId]
+    if (!block) return
+    const num = this.nextTrainNumber(type)
+    const tr = new Train(num, type, 0, "LEFT")
+    tr.yardSiding = blockId
+    tr.placeOnPoly(block.poly, block.poly.length * ratio)
+    tr.status = "STABLED"
+    this.trains.push(tr)
+    this.addLog(`Train ${num} (${type}) stabled at ${label}`, "info")
   }
 
   addLog(msg: string, level: LogEntry["level"] = "info") {
     this.log.push({ t: this.clockString(), msg, level })
-    if (this.log.length > 220) this.log.shift()
+    if (this.log.length > 300) this.log.shift()
   }
 
   clockString(): string {
@@ -204,14 +215,22 @@ export class Engine {
     const occ: Record<string, string[]> = {}
     for (const id of Object.keys(this.layout.blocks)) occ[id] = []
     for (const tr of this.trains) {
-      if (!tr.routeId || !tr.poly) continue
-      const route = this.layout.routes[tr.routeId]
-      if (!route) continue
-      const [tail, head] = tr.occupancy()
-      for (const r of route.ranges) {
-        if (head >= r.start - 1 && tail <= r.end + 1) {
-          if (!occ[r.blockId].includes(tr.id)) occ[r.blockId].push(tr.id)
+      if (!tr.poly) continue
+      if (tr.routeId) {
+        // route-based occupancy
+        const route = this.layout.routes[tr.routeId]
+        if (!route) continue
+        const [tail, head] = tr.occupancy()
+        for (const r of route.ranges) {
+          if (head >= r.start - 1 && tail <= r.end + 1) {
+            if (!occ[r.blockId]) occ[r.blockId] = []
+            if (!occ[r.blockId].includes(tr.id)) occ[r.blockId].push(tr.id)
+          }
         }
+      } else if (tr.yardSiding) {
+        // stabled train: mark only its siding block
+        const bid = tr.yardSiding
+        if (occ[bid] && !occ[bid].includes(tr.id)) occ[bid].push(tr.id)
       }
     }
     this.occupancy = occ
@@ -228,6 +247,7 @@ export class Engine {
     for (const [rid, ar] of this.activeRoutes) {
       if (rid === exceptRoute) continue
       const route = this.layout.routes[rid]
+      if (!route) continue
       for (const b of route.blocks) map.set(b, rid)
     }
     return map
@@ -245,9 +265,7 @@ export class Engine {
     const locked = this.lockedBlocks()
     for (const b of route.blocks) {
       const owner = locked.get(b)
-      if (owner && !force) {
-        return this.refuse(routeId, `Block ${b} locked by ${owner}`, { blockId: b })
-      }
+      if (owner && !force) return this.refuse(routeId, `Block ${b} locked by route ${owner}`, { blockId: b })
       const occBy = this.blockOccupiedBy(b, trainId)
       if (occBy && !force) {
         const t = this.trains.find((x) => x.id === occBy)
@@ -256,6 +274,7 @@ export class Engine {
     }
     for (const pr of route.points) {
       const pt = this.points[pr.id]
+      if (!pt) continue
       if (pt.lockedBy && pt.lockedBy !== routeId && !force) {
         return this.refuse(routeId, `Point ${pr.id} locked by ${pt.lockedBy}`, { pointId: pr.id })
       }
@@ -263,33 +282,22 @@ export class Engine {
 
     for (const pr of route.points) {
       const pt = this.points[pr.id]
+      if (!pt) continue
       pt.target = pr.state
       pt.lockedBy = routeId
       if (pt.state !== pr.state) pt.moving = true
     }
     this.activeRoutes.set(routeId, {
-      routeId,
-      trainId: trainId ?? null,
-      entered: false,
-      setAt: this.time,
-      locked: false,
+      routeId, trainId: trainId ?? null, entered: false, setAt: this.time, locked: false,
     })
     this.addLog(`Route ${routeId} SET${force ? " (OVERRIDE)" : ""} — points locking`, "route")
     return { ok: true }
   }
 
-  private refuse(
-    routeId: string,
-    reason: string,
-    target?: { blockId?: string; pointId?: string },
-  ): { ok: false; reason: string } {
+  private refuse(routeId: string, reason: string, target?: { blockId?: string; pointId?: string }): { ok: false; reason: string } {
     this.refusal = {
-      reason,
-      routeId,
-      at: this.time,
-      flashUntil: this.time + 3,
-      blockId: target?.blockId ?? null,
-      pointId: target?.pointId ?? null,
+      reason, routeId, at: this.time, flashUntil: this.time + 3,
+      blockId: target?.blockId ?? null, pointId: target?.pointId ?? null,
     }
     this.addLog(`INTERLOCKING REFUSAL — ${reason}`, "error")
     return { ok: false, reason }
@@ -300,9 +308,7 @@ export class Engine {
     if (!ar) return { ok: false, reason: "Route not set" }
     const route = this.layout.routes[routeId]
     for (const b of route.blocks) {
-      if (this.blockOccupiedBy(b)) {
-        return this.refuse(routeId, `Cannot release ${routeId} — train on route`)
-      }
+      if (this.blockOccupiedBy(b)) return this.refuse(routeId, `Cannot release ${routeId} — train on route`)
     }
     this.releaseRoute(routeId)
     this.addLog(`Route ${routeId} cancelled by dispatcher`, "route")
@@ -314,17 +320,17 @@ export class Engine {
     if (!route) return
     for (const pr of route.points) {
       const pt = this.points[pr.id]
-      if (pt.lockedBy === routeId) pt.lockedBy = null
+      if (pt && pt.lockedBy === routeId) pt.lockedBy = null
     }
     this.activeRoutes.delete(routeId)
     this.releasing.push({ poly: route.poly, at: this.time, until: this.time + 0.9 })
-    if (this.releasing.length > 8) this.releasing.shift()
+    if (this.releasing.length > 12) this.releasing.shift()
   }
 
   pointsInPlace(route: RouteDef): boolean {
     return route.points.every((pr) => {
       const pt = this.points[pr.id]
-      return pt.state === pr.state && !pt.moving
+      return pt && pt.state === pr.state && !pt.moving
     })
   }
 
@@ -341,39 +347,52 @@ export class Engine {
     return { ok: true }
   }
 
-  // ------------------------------------------------------------- signalling
+  // ─── Signal logic ─────────────────────────────────────────────────
   private aspectFor(signalId: string): SignalAspect {
     const sig = this.layout.signals[signalId]
     if (!sig) return "RED"
 
     if (signalId === "HL_UP") return this.homeAspect("UP")
     if (signalId === "DL_UP") return this.distantFrom(this.homeAspect("UP"))
-
     if (signalId === "HL_DN") return this.homeAspect("DOWN")
     if (signalId === "DL_DN") return this.distantFrom(this.homeAspect("DOWN"))
+    if (signalId === "XR_UP") return this.exitAspect("UP")
+    if (signalId === "XR_DN") return this.exitAspect("DOWN")
 
-    const mUp = signalId.match(/^P(\d)_OUT$/)
-    if (mUp) return this.starterAspect(Number(mUp[1]), "UP")
+    const mOut = signalId.match(/^P(\d+)_OUT$/)
+    if (mOut) return this.starterAspect(Number(mOut[1]), "UP")
+    const mIn = signalId.match(/^P(\d+)_IN$/)
+    if (mIn) return this.starterAspect(Number(mIn[1]), "DOWN")
 
-    const mDn = signalId.match(/^P(\d)_IN$/)
-    if (mDn) return this.starterAspect(Number(mDn[1]), "DOWN")
-
-    if (signalId === "XR_UP") return this.homeAspect("UP_EXIT")
-    if (signalId === "XR_DN") return this.homeAspect("DN_EXIT")
     return "RED"
   }
 
-  private homeAspect(dir: "UP" | "DOWN" | "UP_EXIT" | "DN_EXIT"): SignalAspect {
-    const dirPrefix = dir === "UP" || dir === "UP_EXIT" ? "U" : "D"
-    const kind = dir.includes("EXIT") ? "DEP" : "ARR"
+  private homeAspect(dir: "UP" | "DOWN"): SignalAspect {
     let foundActive = false
     for (const [rid, ar] of this.activeRoutes) {
       const route = this.layout.routes[rid]
-      if (dir === "UP" && !(route.kind === "ARR" || route.kind === "THRU") ) continue
-      if (dir === "DOWN" && !(route.kind === "ARR" || route.kind === "THRU") ) continue
-      if (dir === "UP_EXIT" && !(route.kind === "DEP" || route.kind === "THRU")) continue
-      if (dir === "DN_EXIT" && !(route.kind === "DEP" || route.kind === "THRU")) continue
-      if (route.dir !== (dir.includes("UP") ? "UP" : "DOWN")) continue
+      if (!route) continue
+      if (dir === "UP" && !(route.kind === "ARR" || route.kind === "THRU")) continue
+      if (dir === "DOWN" && !(route.kind === "ARR" || route.kind === "THRU")) continue
+      if (route.dir !== dir) continue
+      if (!this.pointsInPlace(route)) return "RED"
+      for (const b of route.blocks) {
+        const occ = this.blockOccupiedBy(b, ar.trainId ?? undefined)
+        if (occ) return "RED"
+      }
+      foundActive = true
+    }
+    return foundActive ? "YELLOW" : "RED"
+  }
+
+  private exitAspect(dir: "UP" | "DOWN"): SignalAspect {
+    let foundActive = false
+    for (const [rid, ar] of this.activeRoutes) {
+      const route = this.layout.routes[rid]
+      if (!route) continue
+      if (dir === "UP" && !(route.kind === "DEP" || route.kind === "THRU")) continue
+      if (dir === "DOWN" && !(route.kind === "DEP" || route.kind === "THRU")) continue
+      if (route.dir !== dir) continue
       if (!this.pointsInPlace(route)) return "RED"
       for (const b of route.blocks) {
         const occ = this.blockOccupiedBy(b, ar.trainId ?? undefined)
@@ -389,9 +408,10 @@ export class Engine {
     if (!this.activeRoutes.has(rid)) return "RED"
     const route = this.layout.routes[rid]
     if (!this.pointsInPlace(route)) return "RED"
+    const ar = this.activeRoutes.get(rid)
     for (const b of route.blocks) {
       if (b === `PLAT_${k}`) continue
-      const occ = this.blockOccupiedBy(b, this.activeRoutes.get(rid)?.trainId ?? undefined)
+      const occ = this.blockOccupiedBy(b, ar?.trainId ?? undefined)
       if (occ) return "YELLOW"
     }
     return "GREEN"
@@ -399,14 +419,9 @@ export class Engine {
 
   private distantFrom(home: SignalAspect): SignalAspect {
     switch (home) {
-      case "RED":
-        return "YELLOW"
-      case "YELLOW":
-        return "DOUBLE_YELLOW"
-      case "DOUBLE_YELLOW":
-        return "GREEN"
-      default:
-        return "GREEN"
+      case "RED": return "YELLOW"
+      case "YELLOW": return "DOUBLE_YELLOW"
+      default: return "GREEN"
     }
   }
 
@@ -416,9 +431,9 @@ export class Engine {
     }
   }
 
-  // ----------------------------------------------------------------- trains
+  // ─── Train management ─────────────────────────────────────────────
   private nextTrainNumber(type: TrainType): string {
-    this.trainCounter += type === "FREIGHT" ? 41 : 2
+    this.trainCounter += type === "FREIGHT" ? 41 : type === "LOCO" ? 1 : 2
     return String(this.trainCounter)
   }
 
@@ -432,12 +447,11 @@ export class Engine {
   private tryProcessSpawnQueue() {
     if (this.spawnQueue.length === 0) return
     const job = this.spawnQueue[0]
-    // Check if entry is clear
     const approachClear = job.dir === "LEFT"
       ? !this.blockOccupiedBy("AL_UP1") && !this.blockOccupiedBy("AL_UP2")
       : !this.blockOccupiedBy("AR_DN1") && !this.blockOccupiedBy("AR_DN2")
     if (!approachClear) return
-    this.spawnQueue.shift()!
+    this.spawnQueue.shift()
     const num = this.nextTrainNumber(job.type)
     const tr = new Train(num, job.type, job.platform, job.dir)
     const isThrough = job.platform === 0
@@ -445,17 +459,15 @@ export class Engine {
       ? (job.dir === "LEFT" ? "THRU_UP" : "THRU_DN")
       : (job.dir === "LEFT" ? `ARR_U_P${job.platform}` : `ARR_D_P${job.platform}`)
     const route = this.layout.routes[routeId]
-    tr.assignRoute(route, 6)
-    if (isThrough) {
-      tr.status = "RUNNING_THROUGH"
-      tr.stopS = null
-    } else {
-      tr.status = "APPROACHING"
+    if (!route) {
+      this.addLog(`No route found: ${routeId}`, "error")
+      return
     }
+    tr.assignRoute(route, 6)
+    tr.status = isThrough ? "RUNNING_THROUGH" : "APPROACHING"
     tr.totalDwell = job.type === "FREIGHT" ? 16 : 22
     this.trains.push(tr)
-    const entry = job.dir === "LEFT" ? "Home HL_UP" : "Home HL_DN"
-    this.addLog(`Train ${num} (${job.type}) entered section — approaching ${entry}`, "info")
+    this.addLog(`Train ${num} (${job.type}) entered section`, "info")
   }
 
   private scanSForX(route: RouteDef, targetX: number): number {
@@ -470,13 +482,12 @@ export class Engine {
   }
 
   private blockSpeedCapFor(tr: Train): number {
-    if (!tr.routeId || !tr.poly) return 100
+    if (!tr.routeId || !tr.poly) return 89
     const route = this.layout.routes[tr.routeId]
-    if (!route) return 100
-    const head = tr.s
+    if (!route) return 89
     let minCap = 89
     for (const r of route.ranges) {
-      if (head >= r.start - 5 && head <= r.end + 5) {
+      if (tr.s >= r.start - 5 && tr.s <= r.end + 5) {
         const blk = this.layout.blocks[r.blockId]
         if (blk) {
           const cap = SPEED_CAP[blk.kind] ?? 89
@@ -487,45 +498,47 @@ export class Engine {
     return minCap
   }
 
-  private authorityFor(tr: Train): { authority: number; governing: SignalAspect; homeSigId: string; starterSigId: string | null } {
-    const route = this.layout.routes[tr.routeId!]
-    if (!route) return { authority: tr.s, governing: "RED", homeSigId: "", starterSigId: null }
+  private authorityFor(tr: Train): { authority: number; governing: SignalAspect } {
+    if (!tr.routeId) return { authority: tr.s, governing: "RED" }
+    const route = this.layout.routes[tr.routeId]
+    if (!route) return { authority: tr.s, governing: "RED" }
 
     let governing: SignalAspect = "GREEN"
     let authority = route.poly.length + 40
-    let homeSigId = route.dir === "UP" ? "HL_UP" : "HL_DN"
-    let starterSigId: string | null = null
 
     if (route.kind === "ARR" || route.kind === "THRU") {
       const sigId = route.dir === "UP" ? "HL_UP" : "HL_DN"
-      homeSigId = sigId
       const homeSig = this.layout.signals[sigId]
-      const homeS = this.scanSForX(route, homeSig.at.x) - SAFETY
-      const active = this.activeRoutes.has(route.id) && this.pointsInPlace(route)
-      if (!active || this.signalAspect[sigId] === "RED") {
-        governing = "RED"
-        if (tr.s < homeS) authority = homeS
-        else authority = tr.stopS ?? route.poly.length
-      } else {
-        governing = this.signalAspect[sigId]
-        authority = tr.stopS ?? route.poly.length
+      if (homeSig) {
+        const homeS = this.scanSForX(route, homeSig.at.x) - SAFETY
+        const active = this.activeRoutes.has(route.id) && this.pointsInPlace(route)
+        if (!active || this.signalAspect[sigId] === "RED") {
+          governing = "RED"
+          if (tr.s < homeS) authority = homeS
+          else authority = tr.stopS ?? route.poly.length
+        } else {
+          governing = this.signalAspect[sigId]
+          authority = tr.stopS ?? route.poly.length
+        }
       }
     } else if (route.kind === "DEP") {
       const sigId = route.dir === "UP" ? `P${route.platform}_OUT` : `P${route.platform}_IN`
-      starterSigId = sigId
       const sig = this.layout.signals[sigId]
-      const starterS = this.scanSForX(route, sig.at.x)
-      const depActive = this.activeRoutes.has(route.id) && this.pointsInPlace(route)
-      const asp = this.signalAspect[sigId]
-      if (!depActive || asp === "RED") {
-        governing = "RED"
-        authority = Math.max(tr.s, starterS - SAFETY)
-      } else {
-        governing = asp
-        authority = route.poly.length + 40
+      if (sig) {
+        const starterS = this.scanSForX(route, sig.at.x)
+        const depActive = this.activeRoutes.has(route.id) && this.pointsInPlace(route)
+        const asp = this.signalAspect[sigId]
+        if (!depActive || asp === "RED") {
+          governing = "RED"
+          authority = Math.max(tr.s, starterS - SAFETY)
+        } else {
+          governing = asp
+          authority = route.poly.length + 40
+        }
       }
     }
 
+    // check ahead for occupied blocks
     for (const r of route.ranges) {
       if (r.start <= tr.s) continue
       const occ = this.blockOccupiedBy(r.blockId, tr.id)
@@ -534,19 +547,15 @@ export class Engine {
         governing = "RED"
       }
     }
-    return { authority, governing, homeSigId, starterSigId }
+    return { authority, governing }
   }
 
   private speedCap(aspect: SignalAspect, maxSpeed: number): number {
     switch (aspect) {
-      case "GREEN":
-        return maxSpeed
-      case "DOUBLE_YELLOW":
-        return maxSpeed * 0.7
-      case "YELLOW":
-        return maxSpeed * 0.5
-      case "RED":
-        return maxSpeed * 0.42
+      case "GREEN": return maxSpeed
+      case "DOUBLE_YELLOW": return maxSpeed * 0.7
+      case "YELLOW": return maxSpeed * 0.5
+      case "RED": return maxSpeed * 0.42
     }
   }
 
@@ -554,19 +563,20 @@ export class Engine {
     if (!tr.poly || !tr.routeId) return
     const route = this.layout.routes[tr.routeId]
 
-    // ---------------- Arrival stop detection ----------------
+    // Arrival stop
     if (route.kind === "ARR" && (tr.status === "APPROACHING" || tr.status === "ARRIVING")) {
       if (tr.stopS != null && tr.s >= tr.stopS - 2 && tr.speed < 3) {
         tr.status = "DWELLING"
         tr.dwellRemaining = tr.totalDwell
         tr.speed = 0
-        this.addLog(`Train ${tr.number} arrived & stopped at Platform ${tr.targetPlatform}`, "info")
+        this.addLog(`Train ${tr.number} arrived at Platform ${tr.targetPlatform}`, "info")
         this.audioEvents.push({ kind: "HORN_ARRIVE", trainId: tr.id, at: this.time })
         this.releaseRoute(route.id)
+        return
       }
     }
 
-    // ---------------- Dwell handling ----------------
+    // Dwell
     if (tr.status === "DWELLING") {
       tr.speed = 0
       if (!tr.held) tr.dwellRemaining -= dt
@@ -577,12 +587,14 @@ export class Engine {
       return
     }
 
-    // ---------------- Ready -> Departing transition ----------------
+    // Ready → Departing
     if (tr.status === "READY" && !tr.held) {
       const depId = route.dir === "UP" ? `DEP_U_P${tr.targetPlatform}` : `DEP_D_P${tr.targetPlatform}`
       if (tr.routeId !== depId) {
         const dep = this.layout.routes[depId]
-        const platRange = dep.ranges.find((r) => r.blockId === `PLAT_${tr.targetPlatform}`)!
+        if (!dep) return
+        const platRange = dep.ranges.find((r) => r.blockId === `PLAT_${tr.targetPlatform}`)
+        if (!platRange) return
         const stopRatio = route.dir === "UP" ? 0.62 : 0.38
         const newS = platRange.start + (platRange.end - platRange.start) * stopRatio
         tr.assignRoute(dep, newS)
@@ -596,17 +608,17 @@ export class Engine {
       return
     }
 
-    // ---------------- Through trains: clear when past end ----------------
+    // Through
     if (route.kind === "THRU") {
       if (tr.s - tr.length > route.poly.length + 20) {
         tr.finished = true
         tr.status = "CLEARED"
         this.releaseRoute(route.id)
-        this.addLog(`Train ${tr.number} ran through and cleared the section`, "route")
+        this.addLog(`Train ${tr.number} ran through and cleared`, "route")
       }
     }
 
-    // ---------------- Physics ----------------
+    // Physics
     const { authority, governing } = this.authorityFor(tr)
     const blockCap = this.blockSpeedCapFor(tr)
     const sigCap = this.speedCap(governing, tr.cfg.maxSpeed)
@@ -624,34 +636,27 @@ export class Engine {
     }
 
     const brakeRate = tr.emergency ? tr.cfg.brake * 2.2 : tr.cfg.brake
-    if (tr.speed < target) {
-      tr.speed = Math.min(target, tr.speed + tr.cfg.accel * dt)
-    } else if (tr.speed > target) {
-      tr.speed = Math.max(target, tr.speed - brakeRate * dt)
-    }
+    if (tr.speed < target) tr.speed = Math.min(target, tr.speed + tr.cfg.accel * dt)
+    else if (tr.speed > target) tr.speed = Math.max(target, tr.speed - brakeRate * dt)
     if (tr.speed < 0) tr.speed = 0
-
     tr.s += tr.speed * dt
 
-    // ---------------- Status transitions ----------------
-    const homeSig = route.dir === "UP" ? "HL_UP" : "HL_DN"
-    if (tr.status === "APPROACHING" && this.layout.signals[homeSig]) {
-      const hx = this.layout.signals[homeSig].at.x
-      if (tr.s > this.scanSForX(route, hx)) {
-        tr.status = "ARRIVING"
-      }
+    // Status transitions
+    const homeSigId = route.dir === "UP" ? "HL_UP" : "HL_DN"
+    if (tr.status === "APPROACHING" && this.layout.signals[homeSigId]) {
+      const hx = this.layout.signals[homeSigId].at.x
+      if (tr.s > this.scanSForX(route, hx)) tr.status = "ARRIVING"
     }
 
-    // ---------------- Departure completion ----------------
+    // Departure completion
     if (route.kind === "DEP" && tr.s - tr.length > route.poly.length + 20) {
       tr.finished = true
       tr.status = "CLEARED"
       this.releaseRoute(route.id)
-      this.addLog(`Train ${tr.number} cleared the section — route released`, "route")
+      this.addLog(`Train ${tr.number} cleared the section`, "route")
     }
   }
 
-  // ----------------------------------------------------------------- update
   update(realDt: number) {
     if (this.paused) return
     const dt = Math.min(0.05, realDt) * this.speedMul
@@ -677,6 +682,7 @@ export class Engine {
 
     for (const [rid, ar] of this.activeRoutes) {
       const route = this.layout.routes[rid]
+      if (!route) continue
       if (!ar.locked && this.pointsInPlace(route)) {
         ar.locked = true
         this.addLog(`Route ${rid} LOCKED — signal cleared`, "route")
@@ -685,7 +691,8 @@ export class Engine {
 
     if (this.autoMode) {
       for (const tr of this.trains) {
-        if ((tr.status === "APPROACHING" || tr.status === "RUNNING_THROUGH") && (tr.targetPlatform === 0 || !this.closedPlatforms.has(tr.targetPlatform))) {
+        if ((tr.status === "APPROACHING" || tr.status === "RUNNING_THROUGH") &&
+          (tr.targetPlatform === 0 || !this.closedPlatforms.has(tr.targetPlatform))) {
           const rid = tr.routeId
           if (rid && !this.activeRoutes.has(rid)) {
             const res = this.setRoute(rid, tr.id)
@@ -707,27 +714,20 @@ export class Engine {
     if (this.refusal && this.time > this.refusal.flashUntil + 3) this.refusal = null
   }
 
-  // ----------------------------------------------------------- platform status
   platformStatus(k: number): PlatformStatus {
     if (this.closedPlatforms.has(k)) return "CLOSED"
-    const tr = this.trains.find((t) => t.targetPlatform === k)
+    const tr = this.trains.find((t) => t.targetPlatform === k && !t.yardSiding)
     if (!tr) return "EMPTY"
     switch (tr.status) {
       case "APPROACHING":
-      case "ARRIVING":
-        return "ARRIVING"
-      case "DWELLING":
-        return "BOARDING"
-      case "READY":
-        return "READY"
-      case "DEPARTING":
-        return "DEPARTING"
-      default:
-        return "OCCUPIED"
+      case "ARRIVING": return "ARRIVING"
+      case "DWELLING": return "BOARDING"
+      case "READY": return "READY"
+      case "DEPARTING": return "DEPARTING"
+      default: return "OCCUPIED"
     }
   }
 
-  // ------------------------------------------------------------- operator ctl
   setPlatformClosed(k: number, closed: boolean) {
     if (closed) this.closedPlatforms.add(k)
     else this.closedPlatforms.delete(k)
@@ -763,7 +763,6 @@ export class Engine {
     this.refusal = null
     this.log = []
     this.addLog("Simulation reset", "warn")
-    this.addLog("Up Main & Down Main lines connected to 6 platforms via interlocking.", "info")
     this.setupDefaultScenario()
   }
 }

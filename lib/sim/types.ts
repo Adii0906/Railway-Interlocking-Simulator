@@ -2,7 +2,7 @@ import type { Pt, Polyline } from "./geometry"
 
 export type PointState = "NORMAL" | "REVERSE" | "MOVING"
 export type SignalAspect = "RED" | "YELLOW" | "DOUBLE_YELLOW" | "GREEN"
-export type TrainType = "PASSENGER" | "FREIGHT" | "EXPRESS"
+export type TrainType = "PASSENGER" | "FREIGHT" | "EXPRESS" | "LOCO"
 export type Direction = "UP" | "DOWN" // UP = travelling right, DOWN = travelling left
 
 export type PlatformStatus =
@@ -24,15 +24,17 @@ export type TrainStatus =
   | "HELD"
   | "CLEARED"
   | "WAITING"
+  | "STABLED"
 
 export interface Block {
   id: string
   poly: Polyline
   label?: boolean
   length: number
-  kind: "approach" | "throat" | "lead" | "platform" | "crossover" | "mainline"
+  kind: "approach" | "throat" | "lead" | "platform" | "crossover" | "mainline" | "yard" | "headshunt"
   occupied: boolean
   lockedBy: string | null
+  section?: "station" | "upper_yard" | "lower_yard"
 }
 
 export interface PointDef {
@@ -67,9 +69,20 @@ export interface PlatformDef {
   isMain: boolean
 }
 
+export interface YardSidingDef {
+  id: string
+  label: string
+  blockId: string
+  section: "upper_yard" | "lower_yard"
+  y: number
+  xStart: number
+  xEnd: number
+  purpose: "loco_stable" | "carriage_stable" | "goods" | "maintenance" | "holding"
+}
+
 export interface RouteDef {
   id: string
-  kind: "ARR" | "DEP" | "THRU"
+  kind: "ARR" | "DEP" | "THRU" | "YARD"
   platform: number
   from: string
   to: string
@@ -80,6 +93,7 @@ export interface RouteDef {
   ranges: { blockId: string; start: number; end: number }[]
   stopS?: number
   through?: boolean
+  yardSiding?: string
 }
 
 export interface Layout {
@@ -91,6 +105,7 @@ export interface Layout {
   points: Record<string, PointDef>
   signals: Record<string, SignalDef>
   platforms: PlatformDef[]
+  yardSidings: YardSidingDef[]
   routes: Record<string, RouteDef>
 }
 

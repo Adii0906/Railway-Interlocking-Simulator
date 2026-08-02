@@ -24,22 +24,25 @@ export function CommandBar({
   }
 }) {
   return (
-    <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-border bg-card/80 px-4 py-2.5 backdrop-blur">
+    <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-border bg-card/80 px-4 py-2 backdrop-blur">
+      {/* Identity */}
       <div className="flex items-center gap-2">
         <div className="flex h-8 w-8 items-center justify-center rounded bg-primary/15 text-primary">
           <TrainFront className="h-4 w-4" />
         </div>
         <div className="leading-tight">
-          <div className="text-[13px] font-bold tracking-tight text-foreground">INTERLOCKING</div>
-          <div className="text-[9px] uppercase tracking-[0.2em] text-muted-foreground">Dispatcher Control</div>
+          <div className="text-[12px] font-bold tracking-tight text-foreground">INTERLOCKING JN</div>
+          <div className="text-[8px] uppercase tracking-[0.2em] text-muted-foreground">EI Dispatcher Control Office</div>
         </div>
       </div>
 
+      {/* Clock */}
       <div className="flex items-center gap-2 rounded-md border border-border bg-background/60 px-3 py-1">
         <span className="font-mono text-lg font-bold tabular-nums text-accent">{snap.clock}</span>
         <span className="text-[9px] uppercase tracking-widest text-muted-foreground">{snap.night ? "Night" : "Day"}</span>
       </div>
 
+      {/* Playback */}
       <div className="flex items-center gap-1.5">
         <CtrlButton onClick={actions.togglePause} active={!snap.paused} variant="success">
           {snap.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
@@ -68,8 +71,9 @@ export function CommandBar({
         </CtrlButton>
       </div>
 
+      {/* Modes */}
       <div className="flex items-center gap-1.5">
-        <CtrlButton onClick={actions.toggleAuto} active={snap.autoMode} title="Automatically set arrival routes">
+        <CtrlButton onClick={actions.toggleAuto} active={snap.autoMode} title="Auto-set arrival routes">
           <Cpu className="h-3.5 w-3.5" />
           Auto
         </CtrlButton>
@@ -83,41 +87,33 @@ export function CommandBar({
         </CtrlButton>
       </div>
 
-      {/* Audio controls */}
+      {/* Audio */}
       <div className="flex items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 py-1">
         <button
           type="button"
-          onClick={async () => {
-            await actions.unlockAudio()
-            actions.toggleMute()
-          }}
-          className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-          title={snap.muted ? "Unmute horn" : "Mute horn"}
+          onClick={async () => { await actions.unlockAudio(); actions.toggleMute() }}
+          className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          title={snap.muted ? "Unmute" : "Mute"}
         >
           {snap.muted ? <VolumeX className="h-3.5 w-3.5 text-destructive" /> : <Volume2 className="h-3.5 w-3.5 text-chart-3" />}
         </button>
         <input
-          type="range"
-          min={0}
-          max={1}
-          step={0.01}
+          type="range" min={0} max={1} step={0.01}
           value={snap.muted ? 0 : snap.volume}
-          onChange={(e) => {
-            const v = Number(e.target.value)
-            actions.setVolume(v)
-            if (v > 0 && snap.muted) actions.toggleMute()
-          }}
+          onChange={(e) => { const v = Number(e.target.value); actions.setVolume(v); if (v > 0 && snap.muted) actions.toggleMute() }}
           onClick={actions.unlockAudio}
-          className="h-1 w-24 cursor-pointer accent-primary"
+          className="h-1 w-20 cursor-pointer accent-primary"
           aria-label="Volume"
         />
-        <span className="w-7 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+        <span className="w-6 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
           {Math.round((snap.muted ? 0 : snap.volume) * 100)}
         </span>
       </div>
 
+      {/* Stats */}
       <div className="ml-auto flex items-center gap-3 text-[11px]">
-        <Stat label="Trains" value={snap.stats.total} />
+        <Stat label="Active" value={snap.stats.total - snap.stats.stabled} />
+        <Stat label="Stabled" value={snap.stats.stabled} tone="accent" />
         <Stat label="Through" value={snap.stats.through} tone="accent" />
         <Stat label="Routes" value={snap.stats.activeRoutes} tone="accent" />
         <Stat label="Cleared" value={snap.stats.cleared} tone="success" />

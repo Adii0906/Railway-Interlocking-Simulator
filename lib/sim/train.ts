@@ -2,7 +2,7 @@ import { sampleAt, type Polyline } from "./geometry"
 import type { RouteDef, TrainStatus, TrainType } from "./types"
 
 export interface TrainConfig {
-  maxSpeed: number // world units / sec
+  maxSpeed: number
   accel: number
   brake: number
   coachCount: number
@@ -39,6 +39,15 @@ export const TRAIN_PRESETS: Record<TrainType, TrainConfig> = {
     coachColor: "#6b4a2b",
     locoColor: "#2b2b2b",
   },
+  LOCO: {
+    maxSpeed: 80,
+    accel: 30,
+    brake: 60,
+    coachCount: 0,
+    vehicleLen: 26,
+    coachColor: "#c8402e",
+    locoColor: "#c8402e",
+  },
 }
 
 export interface VehicleRender {
@@ -58,8 +67,8 @@ export class Train {
   cfg: TrainConfig
   routeId: string | null = null
   poly: Polyline | null = null
-  s = 0 // arc-length of head along current poly
-  speed = 0 // world units / sec
+  s = 0
+  speed = 0
   status: TrainStatus = "WAITING"
   targetPlatform: number
   dwellRemaining = 0
@@ -71,10 +80,11 @@ export class Train {
   spawnDir: "LEFT" | "RIGHT"
   destinationChanged = false
   color: string
-  // AI through-running services loop on the through lines, outside interlocking.
   ai = false
   line: string | null = null
-  cruise = 0 // preferred cruising speed for AI trains (world units / sec)
+  cruise = 0
+  // yard trains start stabled in a siding
+  yardSiding: string | null = null
 
   constructor(number: string, type: TrainType, targetPlatform: number, spawnDir: "LEFT" | "RIGHT" = "LEFT") {
     this.id = `T${++uid}`
@@ -87,7 +97,6 @@ export class Train {
   }
 
   get length(): number {
-    // loco + coaches, each with a small gap
     return (this.cfg.coachCount + 1) * (this.cfg.vehicleLen + 4)
   }
 
@@ -98,8 +107,6 @@ export class Train {
     this.stopS = route.stopS ?? null
   }
 
-  // Attach an AI through-running service directly to a running-line polyline,
-  // bypassing the interlocking route system entirely.
   assignPoly(poly: Polyline, lineId: string, atStart: number) {
     this.ai = true
     this.line = lineId
@@ -109,12 +116,20 @@ export class Train {
     this.stopS = null
   }
 
-  // occupancy interval [tail, head] along the current poly
+  // Place train stationary at given position on a polyline (for yard/stabled trains)
+  placeOnPoly(poly: Polyline, atS: number) {
+    this.poly = poly
+    this.s = atS
+    this.routeId = null
+    this.stopS = null
+    this.speed = 0
+    this.status = "STABLED"
+  }
+
   occupancy(): [number, number] {
     return [this.s - this.length, this.s]
   }
 
-  // Positions of every vehicle for rendering
   vehicles(): VehicleRender[] {
     if (!this.poly) return []
     const out: VehicleRender[] = []
