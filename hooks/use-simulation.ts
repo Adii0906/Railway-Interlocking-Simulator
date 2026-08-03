@@ -183,6 +183,8 @@ export function useSimulation() {
     if (canvas && engineRef.current) {
       rendererRef.current = new CanvasRenderer(canvas, engineRef.current)
       rendererRef.current.resize()
+      // Run track-graph validation once on mount
+      rendererRef.current.runValidation()
     }
   }, [])
 

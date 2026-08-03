@@ -123,9 +123,9 @@ export class Engine {
     // ── Place a departing PASSENGER train at Platform 3 ──────────────
     const dep3 = this.layout.routes["DEP_U_P3"]
     if (dep3) {
-      const departing = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 3, "LEFT")
       const platRange3 = dep3.ranges.find((r) => r.blockId === "PLAT_3")
       if (platRange3) {
+        const departing = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 3, "LEFT")
         departing.assignRoute(dep3, platRange3.start + (platRange3.end - platRange3.start) * 0.62)
         departing.status = "DEPARTING"
         departing.speed = 4
@@ -138,13 +138,11 @@ export class Engine {
       }
     }
 
-    // ── Place a PASSENGER train waiting at outer home signal (UP) ────
+    // ── Place a PASSENGER train approaching (UP) ──────────────────────
     const arr4 = this.layout.routes["ARR_U_P4"]
-    if (arr4) {
+    if (arr4 && arr4.poly.length > 30) {
       const waiting = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 4, "LEFT")
-      const homeSigX = this.layout.signals["HL_UP"]?.at.x ?? 380
-      const homeS = this.scanSForX(arr4, homeSigX) - SAFETY
-      waiting.assignRoute(arr4, Math.max(12, homeS - 20))
+      waiting.assignRoute(arr4, 20)
       waiting.status = "APPROACHING"
       waiting.speed = 0
       waiting.held = true
@@ -154,9 +152,9 @@ export class Engine {
     // ── Place a READY PASSENGER at Platform 5 (held) ─────────────────
     const dep5 = this.layout.routes["DEP_U_P5"]
     if (dep5) {
-      const plat5 = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 5, "LEFT")
       const platRange5 = dep5.ranges.find((r) => r.blockId === "PLAT_5")
       if (platRange5) {
+        const plat5 = new Train(this.nextTrainNumber("PASSENGER"), "PASSENGER", 5, "LEFT")
         plat5.assignRoute(dep5, platRange5.start + (platRange5.end - platRange5.start) * 0.5)
         plat5.status = "READY"
         plat5.held = true
@@ -165,14 +163,18 @@ export class Engine {
       }
     }
 
-    // ── Yard trains: place several trains in lower yard sidings ──────
-    this.placeYardTrain("PASSENGER", "LY_S1", 0.7, "Lower Yard – Carriage Stable 1")
+    // ── Middle siding yard trains ────────────────────────────────────
+    this.placeYardTrain("PASSENGER", "MS_CS1", 0.65, "Carriage Stable 1")
+    this.placeYardTrain("PASSENGER", "MS_CS2", 0.65, "Carriage Stable 2")
+    this.placeYardTrain("FREIGHT",   "MS_MT1", 0.6,  "Maintenance 1")
+    this.placeYardTrain("EXPRESS",   "MS_MT2", 0.6,  "Maintenance 2")
+    this.placeYardTrain("LOCO",      "MS_LH1", 0.5,  "Loco Holding 1")
+    this.placeYardTrain("LOCO",      "MS_LH2", 0.5,  "Loco Holding 2")
+    this.placeYardTrain("FREIGHT",   "MS_GD1", 0.5,  "Goods Line 1")
+
+    // ── Lower yard sidings ───────────────────────────────────────────
+    this.placeYardTrain("PASSENGER", "LY_S1", 0.6, "Lower Yard – Reception Siding")
     this.placeYardTrain("FREIGHT",   "LY_S2", 0.6, "Lower Yard – Goods Holding")
-    this.placeYardTrain("PASSENGER", "LY_S3", 0.65,"Lower Yard – Carriage Stable 2")
-    this.placeYardTrain("EXPRESS",   "LY_S4", 0.7, "Lower Yard – Maintenance Bay 1")
-    this.placeYardTrain("LOCO",      "LY_S6", 0.5, "Lower Yard – Loco Holding")
-    this.placeYardTrain("LOCO",      "LY_S7", 0.5, "Lower Yard – Loco Holding 2")
-    this.placeYardTrain("FREIGHT",   "LY_G1", 0.6, "Lower Yard – Goods Line 1")
 
     // ── Upper yard: place locos in stabling sidings ──────────────────
     this.placeYardTrain("LOCO", "UY_S1", 0.5, "Upper Yard – Loco Stable 1")
@@ -364,6 +366,9 @@ export class Engine {
     const mIn = signalId.match(/^P(\d+)_IN$/)
     if (mIn) return this.starterAspect(Number(mIn[1]), "DOWN")
 
+    // Shunt signals — RED when siding occupied, YELLOW otherwise
+    if (signalId.match(/^(UY_SH|LY_SH|MS_SH)/)) return this.shuntAspect(signalId)
+
     return "RED"
   }
 
@@ -417,6 +422,20 @@ export class Engine {
     return "GREEN"
   }
 
+  private shuntAspect(signalId: string): SignalAspect {
+    // Map signal to its nearest siding block ID
+    const shuntMap: Record<string, string> = {
+      "UY_SH1":"UY_S1","UY_SH2":"UY_S2","UY_SH3":"UY_S3","UY_SH4":"UY_S4",
+      "LY_SH1":"LY_S1","LY_SH2":"LY_S2","LY_SH3":"LY_S3","LY_SH4":"LY_S4",
+      "MS_SH1":"MS_CS1","MS_SH2":"MS_CS2","MS_SH3":"MS_CS3",
+      "MS_SH4":"MS_MT1","MS_SH5":"MS_MT2","MS_SH6":"MS_LH1","MS_SH7":"MS_LH2",
+      "MS_SH8":"MS_REC","MS_SH9":"MS_GD1","MS_SH10":"MS_GD2",
+    }
+    const blockId = shuntMap[signalId]
+    if (!blockId) return "RED"
+    return this.blockOccupiedBy(blockId) ? "RED" : "YELLOW"
+  }
+
   private distantFrom(home: SignalAspect): SignalAspect {
     switch (home) {
       case "RED": return "YELLOW"
@@ -448,8 +467,10 @@ export class Engine {
     if (this.spawnQueue.length === 0) return
     const job = this.spawnQueue[0]
     const approachClear = job.dir === "LEFT"
-      ? !this.blockOccupiedBy("AL_UP1") && !this.blockOccupiedBy("AL_UP2")
-      : !this.blockOccupiedBy("AR_DN1") && !this.blockOccupiedBy("AR_DN2")
+      ? !this.blockOccupiedBy("AL_UP1") && !this.blockOccupiedBy("AL_UP2") &&
+        !this.blockOccupiedBy("AL_DN1") && !this.blockOccupiedBy("AL_DN2")
+      : !this.blockOccupiedBy("AR_UP1") && !this.blockOccupiedBy("AR_UP2") &&
+        !this.blockOccupiedBy("AR_DN1") && !this.blockOccupiedBy("AR_DN2")
     if (!approachClear) return
     this.spawnQueue.shift()
     const num = this.nextTrainNumber(job.type)
