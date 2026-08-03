@@ -37,8 +37,8 @@ export default function Page() {
         <section className="order-1 flex min-h-[320px] flex-1 flex-col overflow-hidden rounded-md border border-border bg-[#0a0e14] lg:order-2 relative">
           <canvas
             ref={attachCanvas}
-            className="h-full w-full touch-none"
-            onPointerDown={(e) => handlePointer(e, "click")}
+            className="h-full w-full touch-none cursor-grab"
+            onPointerUp={(e) => handlePointer(e, "click")}
             onPointerMove={(e) => handlePointer(e, "move")}
           />
           {/* Zoom controls overlay */}

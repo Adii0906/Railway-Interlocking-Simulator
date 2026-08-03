@@ -206,9 +206,14 @@ export function useSimulation() {
       const hit = r.pick(sx, sy)
       if (mode === "move") {
         hoverRef.current = hit
-        canvas.style.cursor = hit ? "pointer" : "default"
+        // cursor is managed by renderer's pointermove handler
       } else {
-        setSelected(hit)
+        if (hit) {
+          // Clicked on something — cancel any pan that started on pointerdown
+          r.cancelPan()
+          setSelected(hit)
+        }
+        // If no hit, pan continues (started in renderer's pointerdown)
       }
     },
     [],
