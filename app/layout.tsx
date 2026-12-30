@@ -7,32 +7,15 @@ const geistSans = Geist({ subsets: ['latin'], variable: '--font-sans' })
 const geistMono = Geist_Mono({ subsets: ['latin'], variable: '--font-mono' })
 
 export const metadata: Metadata = {
-  title: 'Interlocking — Railway Dispatcher Simulation',
+  title: 'Railway Interlocking Simulator',
   description:
-    'A real-time railway signalling and interlocking dispatcher simulation: set routes, throw points, control signals and run trains safely.',
-  generator: 'v0.app',
-  icons: {
-    icon: [
-      {
-        url: '/icon-light-32x32.png',
-        media: '(prefers-color-scheme: light)',
-      },
-      {
-        url: '/icon-dark-32x32.png',
-        media: '(prefers-color-scheme: dark)',
-      },
-      {
-        url: '/icon.svg',
-        type: 'image/svg+xml',
-      },
-    ],
-    apple: '/apple-icon.png',
-  },
+    'Set routes, operate points and run trains through a four-platform station, with every signal governed by working interlocking logic.',
+  icons: { icon: '/icon.svg' },
 }
 
 export const viewport: Viewport = {
   colorScheme: 'dark',
-  themeColor: '#0a0e14',
+  themeColor: '#0b0f12',
 }
 
 export default function RootLayout({
